@@ -25,7 +25,6 @@
 #include <WiFi.h>
 #if TTY_HTTP
 #include <WiFiClientSecure.h>
-#include <HTTPClient.h>
 #endif
 #include <strings.h>
 #include <AsyncUDP.h>
@@ -873,21 +872,80 @@ static void textFeed(const uint8_t *data,size_t n){
 static WiFiClientSecure pollTLS;
 static uint32_t pollAt=0;
 static void pollStop(){pollTLS.stop();}
+
+static bool pollReadLine(char *line, size_t capacity, size_t &headersLeft, uint32_t started){
+  size_t used=0;
+  bool cr=false;
+  while(headersLeft && millis()-started<2500){
+    int c=pollTLS.read();
+    if(c<0){if(!pollTLS.connected())return false;delay(1);continue;}
+    --headersLeft;
+    if(cr){
+      if(c!='\n')return false;
+      line[used]=0;
+      return true;
+    }
+    if(c=='\r')cr=true;
+    else{
+      if((c<32 && c!='\t') || c==127 || used+1>=capacity)return false;
+      line[used++]=(char)c;
+    }
+  }
+  return false;
+}
+
 static bool pollRequest(const char *method,const char *id,const uint8_t *body,size_t n,bool read){
   const auto &r=ROUTES[routeIndex];
-  String url="https://"+String(r.host)+":"+String(r.port)+String(r.path);
-  if(url.endsWith("/"))url.remove(url.length()-1);
-  url+="/v1/mesh/"+meshTopic+"/"+id;
-  HTTPClient client;client.setConnectTimeout(2500);client.setTimeout(2500);client.setReuse(true);
-  if(!client.begin(pollTLS,url))return false;
-  client.addHeader("Content-Type","application/octet-stream");
-  int status=client.sendRequest(method,(uint8_t*)body,n);
-  int size=client.getSize();bool ok=status==200&&size>=0&&size<=(int)(33+FRAME+16);
+  if(!pollTLS.connected() && !pollTLS.connect(r.host,r.port,2500))return false;
+  auto fail=[](){pollTLS.stop();return false;};
+  String path=r.path;
+  if(path.endsWith("/"))path.remove(path.length()-1);
+  String header=String(method)+" "+path+"/v1/mesh/"+meshTopic+"/"+id+" HTTP/1.1\r\nHost: "+r.host;
+  if(r.port!=443)header+=":"+String(r.port);
+  header+="\r\nConnection: keep-alive\r\nContent-Type: application/octet-stream\r\nContent-Length: "+String(n)+"\r\n\r\n";
+  if(pollTLS.write((const uint8_t*)header.c_str(),header.length())!=header.length()||
+      (n && pollTLS.write(body,n)!=n))return fail();
+
+  char line[384];
+  size_t headersLeft=4096, length=0;
+  const uint32_t started=millis();
+  if(!pollReadLine(line,sizeof line,headersLeft,started) ||
+      (strncmp(line,"HTTP/1.1 200",12) && strncmp(line,"HTTP/1.0 200",12)) ||
+      (line[12] && line[12]!=' '))return fail();
+  bool close=line[7]=='0', haveLength=false;
+  while(true){
+    if(!pollReadLine(line,sizeof line,headersLeft,started))return fail();
+    if(!line[0])break;
+    char *value=strchr(line,':');
+    if(!value)return fail();
+    *value++=0;
+    while(*value==' ' || *value=='\t')++value;
+    char *end=value+strlen(value);
+    while(end>value && (end[-1]==' ' || end[-1]=='\t'))*--end=0;
+    if(!strcasecmp(line,"Content-Length")){
+      if(haveLength || !*value)return fail();
+      haveLength=true;
+      for(;*value;++value){
+        if(*value<'0'||*value>'9')return fail();
+        length=length*10+(*value-'0');
+        if(length>33+FRAME+16)return fail();
+      }
+    }else if(!strcasecmp(line,"Transfer-Encoding") && strcasecmp(value,"identity"))return fail();
+    else if(!strcasecmp(line,"Connection") && !strcasecmp(value,"close"))close=true;
+  }
+  if(!haveLength || (!read && length))return fail();
+
   // Copy out before processing; Noise response may publish through another request.
   static uint8_t incoming[33+FRAME+16];
-  if(ok&&size){if(!read||!client.getStreamPtr()||client.getStreamPtr()->readBytes(incoming,size)!=(size_t)size)ok=false;}
-  client.end();if(!ok){pollTLS.stop();return false;}
-  if(read&&size)brokerReceive(incoming,size);return true;
+  for(size_t offset=0;offset<length;){
+    if(millis()-started>=2500)return fail();
+    int count=pollTLS.read(incoming+offset,length-offset);
+    if(count>0)offset+=count;
+    else{if(!pollTLS.connected())return fail();delay(1);}
+  }
+  if(close)pollTLS.stop();
+  if(length)brokerReceive(incoming,length);
+  return true;
 }
 static void pollService(){
   if(!relayReady){if(pollRequest("PUT","node",nullptr,0,false))brokerReady();else routeFailed=true;return;}

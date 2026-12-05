@@ -589,6 +589,8 @@ Serial commands at 115200 baud:
 
 With Arduino-ESP32 3.3.12, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,299,116 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The board served the complete setup page from the compressed build and reported its existing relay key and saved Wi-Fi profiles. The compressed page lives in program flash and expands only on a setup request. TLS uses the full SDK CA bundle from flash.
 
+A generated registry enabling every native route family used **1,304,536 bytes** on the same partition. HTTPS polling uses the mailbox's length-delimited binary protocol over a verified TLS connection. It bounds header and response sizes and keeps a connection open when the mailbox allows it. A physical ESP32-C6 using a local test CA completed registration, binary polling, a Noise handshake and `/who` against a controlled HTTPS mailbox.
+
 ## Related projects and future directions
 
 ESP-TTY builds on the protocol and onboarding ideas in:
