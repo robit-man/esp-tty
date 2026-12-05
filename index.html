@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-visual">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
+<meta name="referrer" content="no-referrer">
+<title>TTY NODE | 0 Sessions</title>
+<style>
+:root{color-scheme:dark;--black:#000;--text:#f0f0f0;--muted:#9c9c9c;--edge:rgb(255 255 255 / .16);--edge-strong:rgb(255 255 255 / .32);--surface:rgb(255 255 255 / .045);--hover:rgb(255 255 255 / .11);--selected:rgb(255 255 255 / .17);--error:#ffabab;--connected:#8cdda1;--pending:#e4bc74;--radius:10px;--inset:12px;--gap:8px;--control-height:46px;--fade:100ms;--viewport-top:0px;--viewport-left:0px;--viewport-width:100vw;--viewport-height:100vh;font:400 1rem/1.4 system-ui,sans-serif;background:var(--black);color:var(--text);scrollbar-width:thin;scrollbar-color:#505050 #000}
+*,*::before,*::after{box-sizing:border-box}
+@supports(height:100dvh){:root{--viewport-height:100dvh}}
+button,input{touch-action:manipulation}
+:root{font-synthesis:none}
+html,body{width:100%;height:100%;margin:0;overflow:hidden;overscroll-behavior:none}
+[hidden]{display:none!important}
+::selection{background:#4b4b4b;color:#fff}
+button,input{font:inherit;color:inherit;caret-color:var(--text)}
+button{cursor:pointer;-webkit-tap-highlight-color:transparent;transition:background-color var(--fade),border-color var(--fade),opacity var(--fade)}
+button:disabled{cursor:default;opacity:.46}
+button:not(:disabled):active{transform:scale(.96)}
+:focus-visible{outline:2px solid #ccc;outline-offset:2px}
+.icon-definitions{position:absolute;pointer-events:none}
+#app{position:fixed;top:var(--viewport-top);left:var(--viewport-left);width:var(--viewport-width);height:var(--viewport-height);display:flex;flex-direction:column;background:#000;padding-inline:env(safe-area-inset-left) env(safe-area-inset-right)}
+#controls{display:flex;align-items:center;justify-content:flex-end;gap:2px;flex:none;padding:max(5px,env(safe-area-inset-top,0px)) 8px 2px}
+.icon-button{display:grid;place-items:center;flex:none;width:42px;height:42px;padding:0;border:1px solid transparent;border-radius:var(--radius);background:transparent}
+.icon-button:hover,.icon-button[aria-expanded=true]{background:var(--hover)}
+#toggle-sessions{margin-right:auto}
+.control-icon{display:block;width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+#toggle-sessions .control-icon{transition:transform var(--fade)}
+#toggle-sessions[aria-expanded=true] .control-icon{transform:rotate(180deg)}
+.status-dot{width:8px;height:8px;border-radius:50%;background:#767676;flex:none}
+.status-dot[data-state=connecting]{background:var(--pending)}
+.status-dot[data-state=online]{background:var(--connected)}
+.status-dot[data-state=error]{background:var(--error)}
+#workspace{display:flex;position:relative;flex:1;min-height:0;min-width:0;padding-bottom:env(safe-area-inset-bottom,0px)}
+#session-sidebar{--rail-width:134px;width:0;flex:none;overflow:hidden;transition:width var(--fade) ease-out}
+#app[data-sidebar-open=true] #session-sidebar{width:var(--rail-width)}
+.sidebar-content{width:var(--rail-width);height:100%;padding:3px 5px 10px 7px;overflow:auto;transform:translateX(-100%);transition:transform var(--fade) ease-out}
+#app[data-sidebar-open=true] .sidebar-content{transform:translateX(0)}
+.tab-row{display:flex;width:100%;margin-bottom:4px;overflow:hidden;border-radius:8px;border:1px solid rgb(255 255 255 / .09);background:rgb(255 255 255 / .022)}
+.tab-row[data-selected=true]{border-color:rgb(255 255 255 / .2);background:rgb(255 255 255 / .07)}
+.tab-select{display:flex;align-items:center;gap:6px;flex:1;min-width:0;padding:8px 7px;border:0;background:none;text-align:left;font-size:.75rem}
+.tab-select span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tab-close{display:grid;place-items:center;flex:none;width:26px;border:0;background:none;padding:0}
+.tab-close .control-icon,.pane-action .control-icon{width:13px;height:13px}
+.tab-close:hover,.tab-select:hover,.sidebar-add:hover,.pane-action:hover{background:var(--hover)}
+.sidebar-add{height:34px;align-items:center;justify-content:center;color:var(--muted);cursor:pointer}
+#terminals{position:relative;flex:1;min-width:0;min-height:0;display:flex;flex-direction:column}
+#terminal-panel{display:flex;flex:1;min-width:0;min-height:0;flex-direction:column}
+.pane-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:27px;flex:none;padding:0 2px 0 8px;background:var(--black);color:var(--text);font-size:.75rem;user-select:none}
+.pane-label{display:block;min-width:0;height:25px;line-height:25px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 4px}
+.pane-actions{display:flex;align-items:center;gap:2px;flex:none}
+.pane-action{display:grid;place-items:center;width:26px;height:25px;padding:0;border:0;border-radius:6px;background:none;color:var(--muted)}
+#term{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;white-space:pre-wrap;overflow-wrap:anywhere;margin:0;padding:3px 8px 8px;font:400 var(--term-size,14px)/1.35 ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;color:var(--text);background:#000;tab-size:4;user-select:text;scrollbar-width:thin;scrollbar-color:#505050 #000}
+#send{display:flex;align-items:center;gap:5px;padding:5px 7px;border-top:1px solid var(--edge);flex:none;min-width:0}
+#line{flex:1;min-width:0;height:38px;font:400 16px ui-monospace,monospace}
+#go{width:auto;flex:none;height:38px;padding:0 14px;font-size:.8125rem}
+#empty-workspace{flex:1;min-height:0}
+#empty-workspace button{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);padding:0}
+#empty-workspace button:focus-visible{position:static;width:auto;height:38px;clip-path:none;margin:8px auto;padding:0 12px}
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+/* The overlay follows the visual viewport. Auto margins center a fitting panel
+   and collapse to zero in a short viewport, keeping every row scrollable. */
+dialog{position:fixed;inset:auto;top:var(--viewport-top);left:var(--viewport-left);width:var(--viewport-width);height:var(--viewport-height);max-width:none;max-height:none;margin:0;padding:max(12px,env(safe-area-inset-top,0px)) max(12px,env(safe-area-inset-right,0px)) max(12px,env(safe-area-inset-bottom,0px)) max(12px,env(safe-area-inset-left,0px));border:0;background:rgb(0 0 0 / .66);color:var(--text);overscroll-behavior:contain}
+dialog[open]{display:flex;flex-direction:column;overflow:auto}
+dialog::backdrop{background:transparent}
+#connect{margin:auto;flex:none;min-width:0}
+.modal-panel{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--gap);width:min(100%,340px);margin:0;padding:var(--inset);border:1px solid var(--edge-strong);border-radius:calc(var(--radius) + var(--inset));background:#000}
+.modal-panel:focus{outline:none}
+.field,.modal-button{display:block;width:100%;min-width:0;height:var(--control-height);padding:0 12px;border:1px solid var(--edge);border-radius:var(--radius);background:var(--surface);font-size:16px}
+.field::placeholder{color:var(--muted)}
+.field:focus{border-color:#acacac;outline:none}
+.modal-button{position:relative;font-weight:550}
+.field:disabled{opacity:.65}
+.modal-button:disabled:not([aria-busy=true]){opacity:.46}
+.modal-button[aria-busy=true]{opacity:1}
+.modal-button:hover:not(:disabled){background:var(--selected)}
+.modal-button.primary{background:var(--hover);border-color:var(--edge-strong)}
+.connect-address{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:var(--gap)}
+#reveal-key{white-space:nowrap}
+.dialog-footer{display:flex;justify-content:center}
+#cancel-connect{width:42px;height:42px}
+.hint{color:var(--muted);font-size:.8125rem;margin:0 3px;overflow-wrap:anywhere}
+#connect-label{display:inline-flex;align-items:center;justify-content:center;gap:8px}
+.spinner{width:13px;height:13px;border:1.5px solid var(--edge-strong);border-top-color:var(--text);border-radius:50%;animation:spin 650ms linear infinite}
+@keyframes spin{to{transform:rotate(1turn)}}
+#connect-error{color:var(--error);font-size:.8125rem;margin:0 3px;overflow-wrap:anywhere}
+#connection-menu{position:absolute;z-index:6;inset:calc(max(5px,env(safe-area-inset-top,0px)) + 44px) max(8px,env(safe-area-inset-right,0px)) auto auto;display:grid;gap:12px;width:min(calc(100% - 16px),356px);max-height:calc(var(--viewport-height) - 64px - env(safe-area-inset-top,0px));overflow:auto;overscroll-behavior:contain;padding:var(--inset);border:1px solid var(--edge-strong);border-radius:22px;background:#000;box-shadow:0 8px 28px rgb(0 0 0 / .65)}
+#connection-menu header{display:flex;align-items:center;justify-content:space-between}
+#connection-menu h2{margin:0;font-size:.9375rem;font-weight:650}
+#connection-menu .icon-button{width:30px;height:30px}
+.traffic-panel{display:grid;gap:6px;padding:9px 10px;border:1px solid var(--edge);border-radius:var(--radius)}
+.traffic-legend{display:flex;flex-wrap:wrap;gap:8px;color:var(--muted);font-size:.75rem}
+.traffic-legend span{display:inline-flex;align-items:center;gap:5px}
+.traffic-legend i{display:block;width:9px;height:2px;background:var(--traffic-color)}
+.traffic-in{--traffic-color:var(--connected)}
+.traffic-out{--traffic-color:#e0ab69}
+#traffic-peak{margin-left:auto}
+#traffic-graph{display:block;width:100%;height:66px}
+#traffic-graph line{stroke:var(--edge)}
+#traffic-graph path{fill:none;stroke:var(--traffic-color);stroke-width:1.65;vector-effect:non-scaling-stroke}
+.stats-session{display:grid;gap:4px;padding:0 0 8px;border-bottom:1px solid var(--edge);color:var(--muted);font-size:.75rem;overflow-wrap:anywhere}
+.stats-session strong{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:.8125rem;color:var(--text)}
+.stats-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.stats-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--gap)}
+.stats-actions button{height:38px;font-size:.8125rem;padding:0 5px}
+#status[data-state=online]{color:var(--connected)}
+#status[data-state=error]{color:var(--error)}
+#status[data-state=connecting]{color:var(--pending)}
+@media(max-width:560px){#session-sidebar{--rail-width:114px}.sidebar-content{padding-inline:4px 3px}.tab-select{padding:7px 6px;font-size:.6875rem}#controls{padding-right:4px}#term{padding-left:5px}}
+@media(max-width:480px){#session-sidebar{position:absolute;top:0;left:0;bottom:env(safe-area-inset-bottom,0px);z-index:2;background:var(--black);border-right:0 solid var(--edge)}#app[data-sidebar-open=true] #session-sidebar{border-right-width:1px}#send{padding:5px 5px}#go{padding-inline:10px}}
+@media(pointer:coarse){.tab-close{min-height:42px}.pane-action{height:34px;width:34px}}
+@media(prefers-reduced-motion:reduce){:root{--fade:0ms}.spinner{animation:none}}
+@media(forced-colors:active){.status-dot{forced-color-adjust:none}.tab-row[data-selected=true]{border-color:Highlight}}
+</style>
+</head>
+<body>
+<svg class="icon-definitions" width="0" height="0" aria-hidden="true">
+<symbol id="icon-chevron" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4"/></symbol>
+<symbol id="icon-plus" viewBox="0 0 16 16"><path d="M8 3.5v9M3.5 8h9"/></symbol>
+<symbol id="icon-close" viewBox="0 0 16 16"><path d="m4 4 8 8m0-8-8 8"/></symbol>
+<symbol id="icon-minus" viewBox="0 0 16 16"><path d="M3.5 8h9"/></symbol>
+<symbol id="icon-text" viewBox="0 0 16 16"><path d="M2 12 6 3l4 9M3.5 9h5M10 7h4m-2-2v6"/></symbol>
+</svg>
+<div id="app" data-sidebar-open="false">
+  <div id="controls">
+    <button id="toggle-sessions" class="icon-button" type="button" aria-label="Show sessions" aria-controls="session-sidebar" aria-expanded="false" title="Show sessions"><svg class="control-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-chevron"/></svg></button>
+    <button id="add-session" class="icon-button" type="button" aria-label="New session" title="New session" aria-haspopup="dialog"><svg class="control-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-plus"/></svg></button>
+    <button id="session-status" class="icon-button" type="button" aria-label="Connection status" title="Connection status" aria-expanded="false" aria-controls="connection-menu"><span class="status-dot" aria-hidden="true"></span></button>
+  </div>
+  <main id="workspace" aria-label="Terminal workspace">
+    <aside id="session-sidebar" aria-label="Sessions" inert>
+      <div class="sidebar-content">
+        <div id="session-tab" class="tab-row" data-selected="true" hidden>
+          <button id="select-session" class="tab-select" type="button"><span class="status-dot" aria-hidden="true"></span><span id="tab-name">Chat</span></button>
+          <button id="close-tab" class="tab-close" type="button" aria-label="Close session" title="Close session"><svg class="control-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close"/></svg></button>
+        </div>
+        <button id="add-sidebar-session" class="tab-row sidebar-add" type="button" aria-label="New session" title="New session"><svg class="control-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-plus"/></svg></button>
+      </div>
+    </aside>
+    <div id="terminals">
+      <div id="empty-workspace"><span class="visually-hidden">No terminal sessions</span><button id="empty-connect" class="modal-button" type="button">Connect to node</button></div>
+      <section id="terminal-panel" aria-label="Chat terminal" hidden>
+        <div class="pane-bar">
+          <span id="pane-name" class="pane-label">Chat</span>
+          <div class="pane-actions">
+            <button id="font-smaller" class="pane-action" type="button" aria-label="Decrease terminal text size" title="Decrease text size"><svg class="control-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-minus"/></svg></button>
+            <button id="font-larger" class="pane-action" type="button" aria-label="Increase terminal text size" title="Increase text size"><svg class="control-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-text"/></svg></button>
+            <button id="close-pane" class="pane-action" type="button" aria-label="Close session" title="Close session"><svg class="control-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close"/></svg></button>
+          </div>
+        </div>
+        <pre id="term" role="log" aria-live="polite" aria-label="Chat output" tabindex="0"></pre>
+        <form id="send" autocomplete="off">
+          <input id="line" class="field" placeholder="Message" aria-label="Terminal input" maxlength="205" disabled autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button id="go" class="modal-button" disabled>Send</button>
+        </form>
+      </section>
+    </div>
+  </main>
+  <section id="connection-menu" aria-labelledby="connection-menu-title" hidden>
+    <header><h2 id="connection-menu-title">Connections</h2><button id="close-stats" class="icon-button" type="button" aria-label="Close connection statistics"><svg class="control-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close"/></svg></button></header>
+    <div class="traffic-panel">
+      <div class="traffic-legend"><span class="traffic-in"><i aria-hidden="true"></i>Received</span><span class="traffic-out"><i aria-hidden="true"></i>Sent</span><span id="traffic-peak">0 B/s</span></div>
+      <svg id="traffic-graph" viewBox="0 0 290 66" preserveAspectRatio="none" role="img" aria-label="Relay traffic over the last 30 seconds"><line x1="0" y1="1" x2="290" y2="1"/><line x1="0" y1="33" x2="290" y2="33"/><line x1="0" y1="65" x2="290" y2="65"/><path id="traffic-rx" class="traffic-in"/><path id="traffic-tx" class="traffic-out"/></svg>
+    </div>
+    <div class="stats-session">
+      <div class="stats-row"><strong id="stats-name">TTY node</strong><span class="status-dot" aria-hidden="true"></span></div>
+      <span id="status" role="status" data-state="offline">Offline</span>
+      <div class="stats-row"><span>Received</span><output id="rx-count">0 B</output></div>
+      <div class="stats-row"><span>Sent</span><output id="tx-count">0 B</output></div>
+      <div class="stats-row"><span>Transport</span><span>Noise / WSS</span></div>
+    </div>
+    <div class="stats-actions"><button id="stats-connect" class="modal-button" type="button">Connect to node</button><button id="stats-disconnect" class="modal-button" type="button" disabled>Disconnect</button></div>
+  </section>
+</div>
+<dialog id="connect-dialog" aria-labelledby="connect-title">
+  <form id="connect" class="modal-panel" autocomplete="off" tabindex="-1" autofocus>
+    <h1 id="connect-title" class="visually-hidden">Connect to node</h1>
+    <div class="connect-address">
+      <input id="key" class="field" placeholder="64-character relay key" aria-label="64-character Relay key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required pattern="[0-9a-fA-F]{64}" maxlength="64">
+      <button id="reveal-key" class="modal-button" type="button" aria-controls="key" aria-pressed="false">Show</button>
+    </div>
+    <input id="name" class="field" placeholder="Nickname" aria-label="Nickname" maxlength="24" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+    <p id="connect-error" role="alert" hidden></p>
+    <button id="connect-submit" class="modal-button primary" type="submit" disabled><span id="connect-label"><span id="spinner" class="spinner" aria-hidden="true" hidden></span><span id="connect-text">Connect</span></span></button>
+    <p class="hint" id="connect-hint">Room passwords are entered in the terminal.</p>
+    <div class="dialog-footer"><button id="cancel-connect" class="icon-button" type="button" aria-label="Close connection dialog" title="Close"><svg class="control-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close"/></svg></button></div>
+  </form>
+</dialog>
+<script type="module">
+
+// Reference chat-only interpreter. Serve this file over HTTPS from a trusted origin.
+// Uses the existing TTY relay and Noise NNpsk0_25519_AESGCM_SHA256.
+const $=id=>document.getElementById(id), E=new TextEncoder(), D=new TextDecoder(), enc=s=>E.encode(s), zeros=new Uint8Array(12), api='https://tty.pointblankllc.com';
+const cat=(...xs)=>{const b=new Uint8Array(xs.reduce((n,x)=>n+x.length,0));let i=0;for(const x of xs){b.set(x,i);i+=x.length}return b};
+const hex=b=>Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');
+const sha=async b=>new Uint8Array(await crypto.subtle.digest('SHA-256',b));
+const b64=b=>btoa(String.fromCharCode(...b)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+const hk=async (ck,p,n)=>{const k=await crypto.subtle.importKey('raw',p.length?p:new Uint8Array(0),'HKDF',false,['deriveBits']);const b=new Uint8Array(await crypto.subtle.deriveBits({name:'HKDF',hash:'SHA-256',salt:ck,info:new Uint8Array(0)},k,n*256));return Array.from({length:n},(_,i)=>b.slice(i*32,i*32+32))};
+const aes=k=>crypto.subtle.importKey('raw',k,{name:'AES-GCM'},false,['encrypt','decrypt']);
+const crypt=async (op,key,iv,ad,b)=>new Uint8Array(await crypto.subtle[op]({name:'AES-GCM',iv,additionalData:ad,tagLength:128},key,b));
+const nonce=n=>{if(n>=0xffffffff)throw Error('Record limit');const b=new Uint8Array(12);new DataView(b.buffer).setUint32(8,n);return b};
+async function initiate(psk){let ck=new Uint8Array(32);ck.set(enc('Noise_NNpsk0_25519_AESGCM_SHA256'));let h=await sha(cat(ck,enc('tty-websocket-v2'))), o;[ck,o]=await hk(ck,psk,3);h=await sha(cat(h,o));const kp=await crypto.subtle.generateKey({name:'X25519'},false,['deriveBits']);const pub=new Uint8Array(await crypto.subtle.exportKey('raw',kp.publicKey));h=await sha(cat(h,pub));[ck,o]=await hk(ck,pub,2);const proof=await crypt('encrypt',await aes(o),zeros,h,new Uint8Array(0));h=await sha(cat(h,proof));return{first:cat(pub,proof),finish:async reply=>{if(reply.length!==48)throw Error('Invalid handshake');const remote=reply.slice(0,32);h=await sha(cat(h,remote));[ck]=await hk(ck,remote,2);const pk=await crypto.subtle.importKey('raw',remote,{name:'X25519'},false,[]);const shared=new Uint8Array(await crypto.subtle.deriveBits({name:'X25519',public:pk},kp.privateKey,256));if(shared.every(x=>x===0))throw Error('Invalid peer key');[ck,o]=await hk(ck,shared,2);await crypt('decrypt',await aes(o),zeros,h,reply.slice(32));const [out,inc]=await hk(ck,new Uint8Array(0),2);return {tx:await aes(out),rx:await aes(inc)}}}}
+let socket=null, generation=0, session=null, screen='', cursor=0, escaped='', incoming=Promise.resolve(), outgoing=Promise.resolve();
+let active=false, phase='offline', rxBytes=0, txBytes=0, termSize=14, timeout=0;
+const dialog=$('connect-dialog');
+const fmt=n=>n<1024?n+' B':(n/1024).toFixed(1)+' KB';
+function traffic(){ $('rx-count').textContent=fmt(rxBytes); $('tx-count').textContent=fmt(txBytes) }
+const samples=Array.from({length:30},()=>[0,0]);let lastRx=0,lastTx=0,lastSample=Date.now();
+function sampleTraffic(){
+  const now=Date.now(),elapsed=Math.max(.001,(now-lastSample)/1000);
+  if(elapsed>30)samples.fill([0,0]);
+  samples.push([Math.max(0,rxBytes-lastRx)/elapsed,Math.max(0,txBytes-lastTx)/elapsed]);samples.shift();
+  lastRx=rxBytes;lastTx=txBytes;lastSample=now;
+  const peak=Math.max(1,...samples.flat());
+  for(const [id,col] of [['traffic-rx',0],['traffic-tx',1]])$(id).setAttribute('d',samples.map((v,i)=>(i?'L':'M')+(i*10)+' '+(65-64*v[col]/peak).toFixed(2)).join(' '));
+  $('traffic-peak').textContent=fmt(Math.max(...samples.flat()))+'/s';
+}
+function validConnect(){return /^[0-9a-f]{64}$/i.test($('key').value.trim())&&!!$('name').value.trim()}
+function refreshConnect(){
+  const busy=phase==='connecting';
+  $('connect-submit').disabled=busy||!validConnect();
+  $('connect-submit').setAttribute('aria-busy',String(busy));
+  $('spinner').hidden=!busy;$('connect-text').textContent=busy?'Connecting…':'Connect';
+  $('key').disabled=$('name').disabled=$('reveal-key').disabled=busy;
+}
+$('key').addEventListener('input',refreshConnect);$('name').addEventListener('input',refreshConnect);
+setInterval(sampleTraffic,1000);
+function state(msg,kind='offline'){
+  phase=kind; $('status').textContent=msg;$('status').dataset.state=kind;
+  for(const d of document.querySelectorAll('.status-dot'))d.dataset.state=kind;
+  $('session-status').title=msg;$('session-status').setAttribute('aria-label',msg+'. Open connection statistics');
+  $('stats-disconnect').disabled=!active||kind==='offline'||kind==='error';
+  refreshConnect();
+}
+function showSession(name){
+  active=true;
+  $('session-tab').hidden=$('terminal-panel').hidden=false;$('empty-workspace').hidden=true;
+  const label=name+' @ node'; for(const id of ['tab-name','pane-name','stats-name'])$(id).textContent=label;
+  document.title='TTY NODE | 1 Session';
+}
+function menu(open){ $('connection-menu').hidden=!open;$('session-status').setAttribute('aria-expanded',String(open));if(open){traffic();sampleTraffic()} }
+function showConnect(){
+  menu(false);$('connect-error').hidden=true;
+  $('connect-hint').textContent=active?'A new connection replaces the current session.':'Room passwords are entered in the terminal.';
+  if(!dialog.open){dialog.showModal();$('connect').focus({preventScroll:true})}refreshConnect();
+}
+function concealKey(){ $('key').type='password';$('reveal-key').textContent='Show';$('reveal-key').setAttribute('aria-pressed','false') }
+function dismiss(){ $('key').value='';concealKey(); if(dialog.open)dialog.close();refreshConnect(); }
+function cancelConnect(){if(phase==='connecting')endSession(true);dismiss()}
+function endSession(clear){
+  ++generation;clearTimeout(timeout);const w=socket;socket=null;w?.close();reset('Disconnected');
+  if(clear){active=false;$('session-tab').hidden=$('terminal-panel').hidden=true;$('empty-workspace').hidden=false;screen='';cursor=0;escaped='';$('term').textContent='';$('stats-name').textContent='TTY node';document.title='TTY NODE | 0 Sessions';}
+  $('stats-disconnect').disabled=true;
+}
+for(const id of ['add-session','add-sidebar-session','empty-connect','stats-connect'])$(id).onclick=showConnect;
+for(const id of ['close-pane','close-tab'])$(id).onclick=()=>endSession(true);
+$('stats-disconnect').onclick=()=>endSession(false);
+$('select-session').onclick=()=>{if(window.matchMedia?.('(max-width:480px)').matches&&$('app').dataset.sidebarOpen==='true')$('toggle-sessions').onclick();($('line').disabled?$('term'):$('line')).focus()};
+$('toggle-sessions').onclick=()=>{
+  const open=$('app').dataset.sidebarOpen!=='true';
+  $('app').dataset.sidebarOpen=String(open);$('session-sidebar').inert=!open;
+  $('toggle-sessions').setAttribute('aria-expanded',String(open));$('toggle-sessions').setAttribute('aria-label',open?'Hide sessions':'Show sessions');$('toggle-sessions').title=open?'Hide sessions':'Show sessions';
+};
+$('session-status').onclick=()=>menu($('connection-menu').hidden);
+$('close-stats').onclick=()=>menu(false);
+$('cancel-connect').onclick=cancelConnect;
+dialog.addEventListener('cancel',e=>{e.preventDefault();cancelConnect()});
+dialog.addEventListener('click',e=>{if(e.target===dialog)cancelConnect()});
+$('reveal-key').onclick=()=>{const show=$('key').type==='password';$('key').type=show?'text':'password';$('reveal-key').textContent=show?'Hide':'Show';$('reveal-key').setAttribute('aria-pressed',String(show))};
+function resizeText(n){termSize=Math.max(10,Math.min(24,termSize+n));$('term').style.setProperty('--term-size',termSize+'px');$('font-smaller').disabled=termSize===10;$('font-larger').disabled=termSize===24}
+$('font-smaller').onclick=()=>resizeText(-1);$('font-larger').onclick=()=>resizeText(1);
+function viewport(){const v=window.visualViewport;if(v){const style=document.documentElement.style;style.setProperty('--viewport-height',v.height+'px');style.setProperty('--viewport-width',v.width+'px');style.setProperty('--viewport-top',v.offsetTop+'px');style.setProperty('--viewport-left',v.offsetLeft+'px')}}
+window.visualViewport?.addEventListener('resize',viewport);window.visualViewport?.addEventListener('scroll',viewport);viewport();
+showConnect();
+
+function render(s){for(const c of s){if(escaped){escaped+=c;if(escaped==='\x1b[2K'){screen=screen.slice(0,cursor);escaped=''}else if(escaped.length>5||(!'\x1b[2K'.startsWith(escaped)))escaped='';continue}if(c==='\x1b'){escaped=c;continue}if(c==='\r'){cursor=screen.lastIndexOf('\n')+1;continue}if(c==='\b'){if(cursor>0)cursor--;continue}if(c==='\n'){screen+='\n';cursor=screen.length;continue}if(c<' ')continue;screen=screen.slice(0,cursor)+c+screen.slice(cursor+1);cursor++}if(screen.length>64000){let d=screen.length-48000;screen=screen.slice(d);cursor=Math.max(0,cursor-d)}$('term').textContent=screen;$('term').scrollTop=$('term').scrollHeight;const locked=/Password:\s*$/.test(screen);$('line').type=locked?'password':'text';$('line').placeholder=locked?'Room password':'Message'}
+function reset(msg,kind='offline'){session=null;clearTimeout(timeout);state(msg,kind);$('line').disabled=$('go').disabled=true;$('line').value='';$('line').type='text';$('line').placeholder='Message'}
+function fail(g,e){if(g!==generation)return;const msg=String(e.message||e);++generation;$('key').value='';concealKey();reset(msg,'error');const w=socket;socket=null;w?.close();showConnect();$('connect-error').textContent=msg;$('connect-error').hidden=false}
+function send(type,payload,g=generation){const s=session,w=socket;outgoing=outgoing.then(async()=>{if(g!==generation||!s||w.readyState!==1)return;const data=await crypt('encrypt',s.tx,nonce(s.ti++),new Uint8Array(0),cat(Uint8Array.of(type),payload));if(g===generation&&w.readyState===1){w.send(data);txBytes+=data.length;traffic()}}).catch(e=>fail(g,e));return outgoing}
+$('connect').onsubmit=async ev=>{ev.preventDefault();if(phase==='connecting'||!validConnect())return;const raw=$('key').value.trim(),nickname=$('name').value.trim();const g=++generation;socket?.close();socket=null;reset('Resolving…','connecting');showSession($('name').value.trim());rxBytes=txBytes=lastRx=lastTx=0;samples.fill([0,0]);lastSample=Date.now();traffic();$('connect-error').hidden=true;timeout=setTimeout(()=>fail(g,Error('Connection timed out')),25000);screen='';cursor=0;escaped='';$('term').textContent='';incoming=Promise.resolve();outgoing=Promise.resolve();try{if(!isSecureContext)throw Error('Serve this page over HTTPS.');if(!/^[0-9a-f]{64}$/i.test(raw))throw Error('Invalid Relay key');const psk=Uint8Array.from(raw.match(/../g),x=>parseInt(x,16));$('key').value='';concealKey();const token=b64(psk);const lookup=hex(await sha(enc('tty-relay-lookup-v1:'+token))), admission=hex(await sha(enc('tty-relay-admission-v1:'+token)));const res=await fetch(api+'/v1/resolve',{headers:{'X-TTY-Lookup':lookup},cache:'no-store'});if(!res.ok)throw Error('Lookup failed: '+res.status);const room=(await res.text()).trim();if(!/^[a-f0-9]{64}$/.test(room))throw Error('Invalid room response');const hello=await initiate(psk);psk.fill(0);if(g!==generation)return;const w=socket=new WebSocket(api.replace('https:','wss:')+'/v1/terminal/'+room,['tty.relay.v1',admission]);w.binaryType='arraybuffer';w.onopen=()=>{if(g===generation){state('Authenticating…','connecting');w.send(hello.first);txBytes+=hello.first.length;traffic()}};w.onmessage=ev=>{incoming=incoming.then(async()=>{if(g!==generation)return;if(!(ev.data instanceof ArrayBuffer))throw Error('Invalid relay frame');const b=new Uint8Array(ev.data);rxBytes+=b.length;traffic();if(!session){const keys=await hello.finish(b);if(g!==generation)return;session={...keys,ti:0,ri:0};await send(0,enc(JSON.stringify({type:'hello',v:1,user:nickname,cols:80,rows:24,resume:false})),g);return}const p=await crypt('decrypt',session.rx,nonce(session.ri++),new Uint8Array(0),b);if(g!==generation)return;if(p[0]===1){render(D.decode(p.slice(1)));return}if(p[0]!==0)throw Error('Invalid record type');const c=JSON.parse(D.decode(p.slice(1)));if(c.type==='ready'){clearTimeout(timeout);state('Connected','online');$('line').disabled=$('go').disabled=false;dismiss();$('line').focus()}else if(c.type==='error'||c.type==='closed')throw Error(c.message||c.type)}).catch(e=>fail(g,e))};w.onerror=()=>fail(g,Error('Relay connection failed'));w.onclose=()=>{if(g===generation){if(phase==='connecting')fail(g,Error('Relay closed before the node was ready'));else{++generation;socket=null;reset('Disconnected; enter the same key to reconnect')}}};}catch(e){fail(g,e)}};
+$('send').onsubmit=e=>{e.preventDefault();if(!session||$('line').disabled)return;const v=$('line').value;$('line').value='';if(/[^\x20-\x7e]/.test(v)){render('\r\n[ASCII only]\r\n');return}send(1,enc(v+'\r'));};
+</script>
+</body>
+</html>
