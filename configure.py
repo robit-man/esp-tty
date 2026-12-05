@@ -72,7 +72,7 @@ def main():
     args = cli.parse_args()
     try:
         config = json.loads(args.registry.read_text(encoding="utf-8"))
-        source = Path(__file__).with_name("nodde.ino")
+        source = Path(__file__).with_name("node.ino")
         output = args.sketch_directory / (args.sketch_directory.name + ".ino")
         if output.resolve() == source.resolve():
             raise ValueError("Choose a separate directory for the configured sketch")

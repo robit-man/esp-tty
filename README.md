@@ -86,13 +86,13 @@ The diagrams above describe the legacy TTY/Quick Tunnel route. Firmware v22 can 
 
 ## Firmware and interpreter
 
-The current sketch is **firmware v22**, stored as [`nodde.ino`](nodde.ino). It retains saved Wi-Fi profiles, node identity, and chat history while adding native broker routes and automatic provider failover.
+The current sketch is **firmware v22**, stored as [`node.ino`](node.ino). It retains saved Wi-Fi profiles, node identity, and chat history while adding native broker routes and automatic provider failover.
 
 For Arduino, place the sketch in a folder with the same basename:
 
 ```text
 nodde/
-└── nodde.ino
+└── node.ino
 ```
 
 ### ESP32 firmware (.ino)
@@ -585,7 +585,7 @@ Serial commands at 115200 baud:
 - `p` — reopen the open setup portal.
 - `k` — print the private connection key; avoid exposing the output publicly.
 
-**Validation status:** `nodde.ino` compiled for XIAO_ESP32C6 with Arduino-ESP32 3.3.8, WebSockets 2.7.2, and ArduinoJson 7.4.3. The Huge APP partition build used 1,316,576 bytes of program storage. Physical v22 testing, including Wi-Fi failover and peer capacity, remains open.
+**Validation status.** The default `node.ino` compiled for XIAO_ESP32C6 with Arduino-ESP32 3.3.8, WebSockets 2.7.2, and ArduinoJson 7.4.3. A physical v22 build joined its saved Wi-Fi and preserved its key. Chromium completed a Noise handshake and ran `/who` over both NATS and STOMP with Pointblank DNS blocked. The v22 test build still failed to connect to the production Relay with Arduino-ESP32 3.3.12. The board's original app and partition table were restored and its existing key worked on the production site. Wi-Fi roaming, peer capacity, and physical tests for the remaining providers are pending.
 
 ## Related projects and future directions
 
