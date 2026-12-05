@@ -2,13 +2,15 @@
 
 **A persistent, encrypted, addressable terminal chat node on a single ESP32-C6.**
 
-ESP-TTY turns a small, Wi-Fi-connected microcontroller into an independently addressable chat server. Configure it once through its own captive Wi-Fi portal, share its 64-character hexadecimal connection key, and connect to it from a compatible TTY interpreter without knowing its IP address, configuring a router, or hosting a public web server on the device.
+ESP-TTY turns a small, Wi-Fi-connected microcontroller into an independently addressable chat server. Save up to eight Wi-Fi networks through its own captive portal, share its 64-character hexadecimal connection key, and connect to it from the existing TTY interpreter without knowing its IP address, configuring a router, or hosting a public web server on the device.
 
 The ESP32 performs the application logic, authentication, cryptography, peer management and persistent message storage. A lightweight external rendezvous/relay service provides discovery and transports encrypted frames between the participants.
 
 | Firmware | Interpreter | Transport | Storage |
 |---|---|---|---|
-| ESP32-C6 / Arduino | Standalone HTML + Web Crypto | TLS WebSocket relay + Noise | LittleFS + NVS |
+| ESP32-C6 / Arduino | [TTY browser client](https://robit-man.github.io/tty/) | TLS WebSocket relay + Noise | LittleFS + NVS |
+
+**Connect to your node:** [https://robit-man.github.io/tty/](https://robit-man.github.io/tty/). No local client installation or separately hosted frontend is required.
 
 > **Design goal:** the node's identity should survive changes to its physical network, IP address and the location of the frontend. The address is a capability, not a hostname.
 
@@ -17,6 +19,7 @@ The ESP32 performs the application logic, authentication, cryptography, peer man
 - [Architecture](#architecture)
 - [Firmware and interpreter](#firmware-and-interpreter)
 - [Installation and onboarding](#installation-and-onboarding)
+- [Multiple saved Wi-Fi networks](#multiple-saved-wi-fi-networks)
 - [Identity and discovery specification](#identity-and-discovery-specification)
 - [Wire protocol specification](#wire-protocol-specification)
 - [Captive portal API](#captive-portal-api)
@@ -47,7 +50,7 @@ flowchart LR
         REG --- DIR
         REG --- MUX
     end
-    subgraph B["Any HTTPS frontend origin"]
+    subgraph B["TTY browser client"]
         C1["Browser A"]
         C2["Browser B"]
     end
@@ -64,7 +67,7 @@ The relay multiplexes multiple independent logical peer sessions into the ESP's 
 
 - No stable public IP, dynamic DNS, port forwarding or inbound connection to the ESP is required.
 - The same key works after the node moves to another permitted Wi-Fi network.
-- The standalone frontend can be published at an arbitrary HTTPS origin and URL prefix, provided the relay permits that origin.
+- The node automatically selects a known Wi-Fi network when it moves between home, work, travel routers or phone hotspots.
 - Users do not configure a relay URL in the frontend or include a hostname in their 64-character key.
 - The ESP is the actual chat server, not merely a remote display for a cloud-hosted chat application.
 - A relay is still necessary in this implementation. The key alone is not a universal Internet routing mechanism.
@@ -83,16 +86,15 @@ The current implementation uses the TTY/Quick Tunnel rendezvous infrastructure. 
 
 ## Firmware and interpreter
 
-This README describes **firmware v12** and **standalone interpreter v3**. The preceding v11 firmware established the working hardware connection; v12 retains the transport and application logic while redesigning the captive setup interface.
+This README describes **firmware v14** using the existing [TTY browser client](https://robit-man.github.io/tty/). v11 established the working physical hardware connection; v12 modernized the captive portal, v13 introduced a boot configuration window, and v14 adds multiple saved Wi-Fi profiles with automatic selection and failover. The TTY wire protocol and device identity are unchanged.
 
 Suggested GitHub repository layout:
 
 ```text
 esp-tty/
 ├── README.md
-├── index.html              # tty-node-interpreter-v3.html
-└── tty_node_v12/
-    └── tty_node_v12.ino
+└── tty_node_v14/
+    └── tty_node_v14.ino
 ```
 
 ### ESP32 firmware (.ino)
@@ -101,13 +103,11 @@ A single Arduino sketch contains the embedded setup HTML/CSS/JS, bounded HTTP pa
 
 It uses ESP-IDF/Arduino networking, mbedTLS cryptographic primitives and ArduinoJson. Peer objects are allocated on demand rather than preallocated for every possible connection.
 
-### Standalone interpreter (HTML)
+### Existing TTY interpreter
 
-The browser implementation is a single self-contained file with a black terminal interface, onboarding modal, nickname/key input, live connection indicators and message input. It uses native browser WebSocket and Web Crypto APIs for SHA-256, HKDF, X25519 and AES-GCM.
+Open **[TTY](https://robit-man.github.io/tty/)** in a current browser and enter the node's private 64-character hex key and a nickname. If the node has room access protection, respond to its terminal password prompt.
 
-The frontend does not need Node.js, a build pipeline, a frontend framework, a same-origin backend, or a fixed hosting path. Serve it over HTTPS, using a current browser that supports Web Crypto X25519. GitHub Pages is suitable when the rendezvous service supports its Origin and CORS configuration.
-
-The interpreter handles the chat subset of TTY; it is not a general SSH client, full terminal emulator, desktop streaming client or file-transfer application.
+No ESP-specific client or separate HTML file is needed. The interpreter resolves the key through the TTY rendezvous service, establishes the encrypted WebSocket session and renders the terminal. The firmware implements the chat subset of TTY; it does not expose SSH, a desktop, or a file-transfer service.
 
 ## Installation and onboarding
 
@@ -125,7 +125,7 @@ The interpreter handles the chat subset of TTY; it is not a general SSH client, 
 2. Select **XIAO_ESP32C6** (or the matching ESP32-C6 board), the correct serial port, and a partition scheme with sufficient application space and a data filesystem partition.
 3. Compile and upload. If the application exceeds the default app partition, select a larger application partition compatible with the board's flash and sufficient LittleFS space. Some Arduino partition tables label the filesystem partition `spiffs` even when used with LittleFS.
 4. Open the serial monitor at **115200 baud** for diagnostics.
-5. Host the interpreter as `index.html` on an HTTPS static host.
+5. Open the existing [TTY interpreter](https://robit-man.github.io/tty/) after the node is registered.
 
 > Preserve NVS and LittleFS when upgrading if you want to retain the node's key, configuration and history. A full flash erase can change the key and destroy chat history. Use a deliberate backup/erase procedure when repurposing flash from an old SPIFFS project.
 
@@ -136,25 +136,37 @@ The interpreter handles the chat subset of TTY; it is not a general SSH client, 
 3. Copy/save the 64-character connection key displayed on the portal **before** configuring Wi-Fi.
 4. Scan for a network, or enter its SSID manually. Enter the upstream Wi-Fi password if required.
 5. Choose an open chat room or a password-protected chat room; the latter requires an 8–64 printable ASCII character password.
-6. Connect. The ESP associates with Wi-Fi, obtains an IP, checks Internet reachability, synchronizes time and registers its outbound TLS WebSocket.
+6. Select **Connect**. The ESP associates with Wi-Fi, obtains an IP, checks Internet reachability, synchronizes time and registers its outbound TLS WebSocket. Only then is the new Wi-Fi profile and global room configuration committed.
 7. Once relay registration is acknowledged and configuration is saved, select **Finish**, or allow the setup AP to close automatically after five minutes of successful registration.
-8. Return to your usual network, open the interpreter, and enter the key and optional nickname. If the room is protected, enter its password at the terminal prompt.
+8. Return to your usual network, open [TTY](https://robit-man.github.io/tty/), and enter the key and optional nickname. If the room is protected, enter its password at the terminal prompt.
 
 The captive portal remains local, with no external assets. It has a compact TTY-style onboarding layout, responsive mobile sizing and viewport rules intended to suppress pinch and input-focus zoom (browser/OS accessibility settings may override these rules).
 
+### Every subsequent boot
+
+A configured node always opens its passwordless setup hotspot for a 20-second window before attempting saved Wi-Fi. A phone or computer joining the hotspot during that period holds the setup mode. It remains available while at least one setup station is associated.
+
+- No station joins: automatically select a saved network after 20 seconds.
+- At least one station joins: hold setup until everyone leaves, the operator submits a configuration, or selects **Use saved networks**.
+- Everyone leaves: wait five seconds to tolerate transient reconnects, then automatically select a saved Wi-Fi profile.
+- Select **Use saved networks**: resume automatic selection immediately, discarding any uncommitted candidate.
+- Closing the captive browser alone does not necessarily disconnect the Wi-Fi station. Use the button or leave the setup Wi-Fi.
+- If nothing has ever been configured, leave the captive AP open indefinitely.
+
 ```mermaid
-stateDiagram-v2
-    [*] --> Setup: No saved Wi-Fi
-    [*] --> Join: Existing configuration
-    Setup --> Join: Submit credentials
-    Join --> Check: Associated + DHCP
-    Join --> Setup: Association timeout
-    Check --> Online: TLS + registration ACK
-    Check --> Assist: Portal authorization needed
-    Assist --> Check: Operator authorizes network
-    Online --> Check: Relay lost
-    Check --> Setup: Recovery timeout
-    Online --> Setup: Serial p
+flowchart TD
+    Power["Power on"] --> AP["Start open setup AP"]
+    AP --> Saved{"Saved profiles?"}
+    Saved -->|No| Setup["Configure first Wi-Fi"]
+    Saved -->|Yes| Window["20-second setup window"]
+    Window -->|Station joins| Hold["Hold configuration"]
+    Window -->|Nobody joins| Scan["Select saved Wi-Fi"]
+    Hold -->|Leave AP for 5s or resume| Scan
+    Hold -->|Connect| Test["Test candidate"]
+    Setup --> Test
+    Test -->|Relay ready| Commit["Commit profile"]
+    Commit --> Online["TTY online"]
+    Scan --> Online
 ```
 
 ### Networks with captive login pages
@@ -173,6 +185,53 @@ flowchart LR
 This is not automated acceptance, credential copying, MAC spoofing, or a guarantee that every captive network supports routing. NAPT expires after ten minutes and is stopped when normal onboarding succeeds. Networks requiring unsupported enterprise authentication or restricting ESP devices may not work.
 
 If the upstream subnet overlaps the setup subnet, the portal can relocate to `172.31.250.1`, `10.253.253.1` or `192.168.251.1`. Rejoin the AP and consult serial output for its new IP.
+
+## Multiple saved Wi-Fi networks
+
+v14 keeps up to **eight** Wi-Fi profiles in nonvolatile memory. Each profile contains an SSID and its Wi-Fi password (empty for open networks). Room access is global, not attached to a particular SSID. Moving between networks never changes the node key or chat history.
+
+### Managing profiles
+
+1. Power-cycle the node and join its setup AP during the 20-second window.
+2. Select a saved network from **Saved networks**, scan for a nearby network, or enter a new SSID manually.
+3. For an existing SSID, **Use saved Wi-Fi password** reuses the credential without exposing it to the browser. Uncheck to change it.
+4. **Connect** tests the configuration and saves it only after relay registration succeeds. A matching SSID is updated, not duplicated; a new SSID is appended without discarding others.
+5. **Save Wi-Fi for later** stores credentials immediately without testing the network, including networks not currently in range. It is available after the initial setup when no Wi-Fi connection or scan is in progress; it does not change room access.
+6. To remove a profile, select it and use the trash button. Forget is available while idle in setup; at least one saved profile must remain. The list is capped at eight profiles.
+7. Select **Use saved networks**, or disconnect the setup Wi-Fi during the boot window, to start automatic selection.
+
+### Automatic network selection and failover
+
+- On normal boot, perform an asynchronous Wi-Fi scan. Match only saved SSIDs and compatible open/protected security types; sort visible matches by strongest observed RSSI, descending.
+- Try one profile at a time. Saved profiles absent from the scan are tried subsequently in stored order, so hidden SSIDs and scan misses can still work.
+- Each automatic association attempt has a 20-second deadline; an explicitly submitted manual connection has 45 seconds. The node does not switch merely because another access point is stronger while the current connection remains healthy.
+- A profile is usable when it has DHCP connectivity and a successful TTY relay registration. If the relay remains unavailable for 60 seconds after association, the node can try the next saved profile.
+- If the current Wi-Fi connection is lost, restart discovery. If all profiles fail, open the recovery AP and begin another scan after a 15-second idle retry delay whenever no setup station is connected. If no saved SSID appears in a successful scan, the recovery AP opens before blind attempts.
+- An attached setup operator or active phone-assisted routing prevents automatic relay-failure switching; this lets the operator authorize a legitimate captive login. An association failure can return to idle recovery rather than silently picking another network while someone is configuring.
+- A failed manually submitted candidate is never committed; if saved profiles exist and the operator leaves, selection can return to the previously saved profiles. **Use saved networks** explicitly cancels an outstanding candidate.
+
+This is reconnect/failover, not seamless Wi-Fi roaming: changing networks can interrupt active Noise sessions. Clients can reconnect using the same key and recover persisted history.
+
+```mermaid
+flowchart TD
+    S["Scan saved networks"] --> R["Rank visible matches by RSSI"]
+    R --> T["Try next saved profile"]
+    T --> D{"DHCP acquired?"}
+    D -->|Yes| A{"Relay registered?"}
+    D -->|No: timeout| N{"More profiles?"}
+    A -->|Yes| O["Online"]
+    A -->|No: timeout, no operator| N
+    A -->|Operator present| P["Phone authorization / recovery"]
+    P --> A
+    N -->|Yes| T
+    N -->|No| W["Recovery AP; wait 15s when idle"]
+    W --> S
+    O -->|Wi-Fi lost| S
+```
+
+### Upgrading an existing node
+
+The old NVS `config` blob is read as the first Wi-Fi profile if the new `wifi-profiles` record does not exist. Its room password verifier is preserved. The next profile save or deletion writes the new bounded profile record, leaving the legacy blob untouched. Forget removes a profile from the active list; it is not a secure erase of old flash sectors or the legacy blob. No flash erase is required. Downgrading to older firmware uses the legacy single-profile configuration, not later v14 edits.
 
 ## Identity and discovery specification
 
@@ -427,15 +486,18 @@ All setup endpoints belong to the local setup AP; they are not part of the publi
 | Method | Path | Function |
 |---|---|---|
 | GET | `/` | Embedded captive onboarding page |
-| GET | `/info` | Node key, CSRF token, connection status and network scan results |
-| POST | `/save` | Stage Wi-Fi configuration and room access settings |
+| GET | `/info` | Node key, CSRF token, connection status, saved SSIDs and network scan results |
+| POST | `/save` | Stage a new/updated profile and global room access; commit after relay ready |
+| POST | `/remember` | Save a Wi-Fi profile for later without network verification (idle setup only) |
+| POST | `/forget` | Remove a saved SSID; idle setup only, retain at least one |
+| POST | `/resume` | End setup and begin automatic selection from saved profiles |
 | POST | `/scan` | Request Wi-Fi scan when not joining/online |
 | POST | `/nat` | Request temporary phone routing |
 | POST | `/stop` | Stop phone routing |
 | POST | `/verify` | Recheck Internet/relay connectivity |
 | POST | `/finish` | Close setup AP after successful registration and configuration save |
 
-Mutating endpoints accept URL-encoded form data with the current `csrf` token. For `/save`, fields are `ssid`, `wifi`, `mode` (open, locked or keep) and `room` (the new room password when locked). SSID is 1–32 bytes; Wi-Fi password is empty for an open upstream network, 8–63 bytes for a normal passphrase or 64 hexadecimal characters. A successful POST typically returns HTTP 202 because work runs asynchronously in the main loop. Validation and state errors use 400, 403 or 409; an internal password-derivation failure returns 500.
+Mutating endpoints accept URL-encoded form data with the current `csrf` token. For `/save`, fields are `ssid`, `wifi`, `mode` (open, locked or keep), `room` (the new room password when locked), and optional `reuse=1` (reuse the saved credential for that exact SSID). `/remember` accepts `ssid`, `wifi` and optional `reuse=1`; `/forget` accepts `ssid`. All require the current CSRF token. The `/info` response includes `profiles` (array of SSID strings only), `maxProfiles`, `activeSSID`, `canManage`, and `bootSetup`. No stored Wi-Fi password is returned. SSID is 1–32 bytes; Wi-Fi password is empty for an open upstream network, 8–63 bytes for a normal passphrase or 64 hexadecimal characters. A successful POST typically returns HTTP 202 because work runs asynchronously in the main loop. Validation and state errors use 400, 403 or 409; an internal password-derivation failure returns 500.
 
 The status endpoint exposes separate Wi-Fi association, IP, Internet probe, time synchronization, relay state/detail and configuration state. The node uses an AP-bound wildcard DNS responder for captive discovery (IPv4 address answers, no recursive DNS) and redirects unrecognized local HTTP requests back to the portal while phone routing is off. The setup API checks the local AP interface and host, and requires a random 128-bit CSRF token for POST requests. An HTTP 204 probe response is only a reachability hint; a registration acknowledgment is the authoritative success condition.
 
@@ -446,7 +508,7 @@ The ESP is designed for constrained flash and RAM, with bounded records and dyna
 | Item | Representation |
 |---|---|
 | Identity seed | 32-byte NVS value, namespace `tty-node` |
-| Wi-Fi / room configuration | NVS configuration structure; room password verifier and salt |
+| Wi-Fi / room configuration | NVS `wifi-profiles` blob with up to eight SSIDs and credentials; global room password verifier and salt |
 | `/chat.log` | Current append-only LittleFS log |
 | `/chat.old` | Previous rotated log |
 | `/peers.json` | Snapshot of authenticated members (session ID, name, joined time) |
@@ -460,6 +522,9 @@ The filesystem is mounted with format-on-mount-failure enabled only when creatin
 |---|---|
 | Logical peer slots | 32, subject to heap and relay limits |
 | Setup AP stations | 2 |
+| Saved Wi-Fi profiles | 8 |
+| Boot setup window / disconnect grace | 20 / 5 seconds |
+| Automatic scan timeout / idle retry delay | 15 / 15 seconds |
 | Message body | 205 printable ASCII bytes |
 | Nickname | 24 allowed characters |
 | History replay | Up to 32 recent records |
@@ -468,10 +533,11 @@ The filesystem is mounted with format-on-mount-failure enabled only when creatin
 | Password derivation | PBKDF2-HMAC-SHA-256, 100,000 iterations, random 16-byte salt, 32-byte verifier |
 | Failed password attempts | 3 per peer; global attempt throttle of 1.5 seconds |
 | Pending session timeout | 90 seconds |
-| Wi-Fi association / relay recovery timeout | 45 / 60 seconds |
+| Automatic / manual association timeout | 20 / 45 seconds |
+| Relay recovery timeout | 60 seconds |
 | Registration ACK timeout | 15 seconds |
 | Roster write interval | At least 5 seconds |
-| Firmware / standalone HTML source | ~68.4 kB / ~31.8 kB (source text, not compiled flash usage) |
+| Firmware source | ~84 kB (source text including embedded captive UI; not compiled flash usage) |
 
 Thirty-two slots are a compile-time upper bound, not a benchmark or guaranteed simultaneous user count. The actual relay may impose a much lower cap. Source sizes likewise do not predict compiled binary size.
 
@@ -485,7 +551,7 @@ Thirty-two slots are a compile-time upper bound, not a benchmark or guaranteed s
 - The ESP decrypts messages to implement the room. Other admitted users receive messages from the ESP; this is not peer-to-peer sender-only encryption or a zero-knowledge server.
 - The relay can observe connection timing, routing information, frame sizes and admission credentials, and can deny or interrupt service.
 - The firmware validates the relay's TLS certificate using the ESP certificate bundle; a valid system clock is needed.
-- The open setup AP and local HTTP portal are intentionally convenient, not a secure management network. Anyone within range while setup is active may attempt to view the key or configuration traffic. The CSRF token and interface checks are not a substitute for access authentication or encryption. Provision in a trusted physical environment and close setup promptly.
+- The open setup AP and local HTTP portal are intentionally convenient, not a secure management network. Anyone within range while setup is active may attempt to view the key or configuration traffic, connect during the startup window, or hold the setup AP open. Keep the device in a trusted physical environment during power-up. The CSRF token and interface checks are not a substitute for access authentication or encryption. Provision in a trusted physical environment and close setup promptly.
 - Chat history and persisted Wi-Fi settings are not application-level encrypted at rest. Use suitable ESP flash encryption, secure boot and device protections if your deployment requires them.
 - The implementation is not formally audited and has no per-user account system, key revocation, guaranteed service availability or delivery guarantee for arbitrary network failures.
 
@@ -497,6 +563,9 @@ Thirty-two slots are a compile-time upper bound, not a benchmark or guaranteed s
 | Sketch exceeds app partition | Select a suitable larger app partition retaining enough LittleFS space |
 | Setup Wi-Fi visible but portal does not open | Open local AP IP manually; disable interfering VPN/cellular fallback if needed; check serial |
 | Associated / DHCP OK, HTTP 204, still connecting | Wi-Fi succeeded. Investigate clock, TLS, DNS, WebSocket registration and relay availability |
+| Node keeps selecting a different network | Automatic selection favors an available saved profile; a healthy relay connection is retained; inspect serial for chosen SSID |
+| New Wi-Fi not saved | Connect must register with the relay before commit; alternatively use Save Wi-Fi for later in idle setup |
+| Setup stays open at boot | Disconnect devices that automatically join the setup AP, or select Use saved networks |
 | TCP/TLS error -9984 | mbedTLS certificate verification failure; check installed core/library, certificate bundle, hostname and clock; do not disable verification |
 | Lookup succeeds but WebSocket fails | Directory mapping may be stale; check exact node registration, admission, Origin policy and reverse-proxy upgrade support |
 | Noise handshake fails | Wrong key, incompatible handshake implementation or incorrect relay binary forwarding |
@@ -510,7 +579,7 @@ Serial commands at 115200 baud:
 - `p` — reopen the open setup portal.
 - `k` — print the private connection key; avoid exposing the output publicly.
 
-**Validation status:** the v11 connection was reported working on physical hardware. The v12 captive interface was exercised with mocked setup responses; its full Arduino build, device behavior and real-world peer capacity have not been independently revalidated here.
+**Validation status:** the v11 connection was reported working on physical hardware. v14 profile migration, storage, selection, boot gating and the captive UI have host-side tests; the full Arduino build, physical Wi-Fi failover and real-world peer capacity have not been independently revalidated here.
 
 ## Related projects and future directions
 
@@ -521,7 +590,7 @@ ESP-TTY builds on the protocol and onboarding ideas in:
 - [robit-man/esp-captive-chat](https://github.com/robit-man/esp-captive-chat) — ESP captive onboarding inspiration.
 - [Noise Protocol Framework](https://noiseprotocol.org/noise.html) — handshake specification.
 
-The architectural primitive is a network-independent capability mapped to a live outbound connection. The node can move between networks and keep its identity; the interpreter can move between HTTPS hosting origins and retain the same operation.
+The architectural primitive is a network-independent capability mapped to a live outbound connection. The node can move between networks and keep its identity; the existing TTY interpreter can resolve the same key regardless of the Wi-Fi network selected by the node.
 
 A future compatible system could extend this primitive with independently hosted or replicated rendezvous directories, signed relay discovery descriptors, additional transport adapters, direct negotiated paths, node services other than chat, stronger onboarding and encrypted storage. Those are design directions, not features implemented by the current sketch.
 
