@@ -10,7 +10,7 @@ The ESP32 performs the application logic, authentication, cryptography, peer man
 |---|---|---|---|
 | ESP32-C6 / Arduino | [TTY browser client](https://robit-man.github.io/tty/) | TLS WebSocket relay + Noise | LittleFS + NVS |
 
-**Connect to your node:** [https://robit-man.github.io/tty/](https://robit-man.github.io/tty/). No local client installation or separately hosted frontend is required.
+**Connect to your node:** use a TTY frontend built with the same provider registry as the firmware. For native v22 routes, use the [decentralized transport build](https://github.com/robit-man/tty/tree/decentralized-transport).
 
 > **Design goal:** the node's identity should survive changes to its physical network, IP address and the location of the frontend. The address is a capability, not a hostname.
 
@@ -82,19 +82,17 @@ The relay multiplexes multiple independent logical peer sessions into the ESP's 
 | Relay | Registration and admission, connection multiplexing, binary forwarding |
 | Wi-Fi / Internet | IP connectivity for the outbound device and browser connections |
 
-The current implementation uses the TTY/Quick Tunnel rendezvous infrastructure. Its service endpoints are configured in the firmware and interpreter source, independently of the URL where the HTML is hosted. A replacement deployment needs a compatible directory and relay known to both sides; automatic arbitrary-relay discovery is not implemented.
+The diagrams above describe the legacy TTY/Quick Tunnel route. Firmware v22 can also use native MQTT, NATS, and Nostr brokers. STOMP, Centrifugo, and HTTPS polling are available when enabled in the sketch and configured with compatible providers. The bundled public broker addresses are for testing. Configure a shared provider for the node and the browser before deploying.
 
 ## Firmware and interpreter
 
-This README describes **firmware v14** using the existing [TTY browser client](https://robit-man.github.io/tty/). v11 established the working physical hardware connection; v12 modernized the captive portal, v13 introduced a boot configuration window, and v14 adds multiple saved Wi-Fi profiles with automatic selection and failover. The TTY wire protocol and device identity are unchanged.
+The current sketch is **firmware v22**, stored as [`nodde.ino`](nodde.ino). It retains saved Wi-Fi profiles, node identity, and chat history while adding native broker routes and automatic provider failover.
 
-Suggested GitHub repository layout:
+For Arduino, place the sketch in a folder with the same basename:
 
 ```text
-esp-tty/
-├── README.md
-└── tty_node_v14/
-    └── tty_node_v14.ino
+nodde/
+└── nodde.ino
 ```
 
 ### ESP32 firmware (.ino)
@@ -105,9 +103,9 @@ It uses ESP-IDF/Arduino networking, mbedTLS cryptographic primitives and Arduino
 
 ### Existing TTY interpreter
 
-Open **[TTY](https://robit-man.github.io/tty/)** in a current browser and enter the node's private 64-character hex key and a nickname. If the node has room access protection, respond to its terminal password prompt.
+Open your configured TTY frontend in a current browser and enter the node's private 64-character hex key. You can enter a nickname or leave the username field blank to join as `guest`. If the node has room access protection, respond to its terminal password prompt.
 
-No ESP-specific client or separate HTML file is needed. The interpreter resolves the key through the TTY rendezvous service, establishes the encrypted WebSocket session and renders the terminal. The firmware implements the chat subset of TTY; it does not expose SSH, a desktop, or a file-transfer service.
+The v22 native broker routes use the [TTY decentralized transport build](https://github.com/robit-man/tty/tree/decentralized-transport) with a provider shared by the browser and firmware. The legacy interpreter uses the TTY rendezvous service when the firmware is configured for that route. The firmware implements the chat subset of TTY.
 
 ## Installation and onboarding
 
@@ -125,7 +123,7 @@ No ESP-specific client or separate HTML file is needed. The interpreter resolves
 2. Select **XIAO_ESP32C6** (or the matching ESP32-C6 board), the correct serial port, and a partition scheme with sufficient application space and a data filesystem partition.
 3. Compile and upload. If the application exceeds the default app partition, select a larger application partition compatible with the board's flash and sufficient LittleFS space. Some Arduino partition tables label the filesystem partition `spiffs` even when used with LittleFS.
 4. Open the serial monitor at **115200 baud** for diagnostics.
-5. Open the existing [TTY interpreter](https://robit-man.github.io/tty/) after the node is registered.
+5. Open the TTY frontend configured for a provider the node uses after the node is registered.
 
 > Preserve NVS and LittleFS when upgrading if you want to retain the node's key, configuration and history. A full flash erase can change the key and destroy chat history. Use a deliberate backup/erase procedure when repurposing flash from an old SPIFFS project.
 
@@ -579,7 +577,7 @@ Serial commands at 115200 baud:
 - `p` — reopen the open setup portal.
 - `k` — print the private connection key; avoid exposing the output publicly.
 
-**Validation status:** the v11 connection was reported working on physical hardware. v14 profile migration, storage, selection, boot gating and the captive UI have host-side tests; the full Arduino build, physical Wi-Fi failover and real-world peer capacity have not been independently revalidated here.
+**Validation status:** `nodde.ino` compiled for XIAO_ESP32C6 with Arduino-ESP32 3.3.8, WebSockets 2.7.2, and ArduinoJson 7.4.3. The Huge APP partition build used 1,316,576 bytes of program storage. Physical v22 testing, including Wi-Fi failover and peer capacity, remains open.
 
 ## Related projects and future directions
 

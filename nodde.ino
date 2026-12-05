@@ -1,20 +1,32 @@
 /* TTY NODE / ESP32-C6 / single sketch
- * v11 / SDK CA bundle / relay diagnostics / persistent captive detection / always-open recoverable setup / MAC-bound cryptographic identity / open initial setup AP / bounded native TCP setup server / heap-adaptive peers + flash roster / phone-assisted captive portal / Arduino ESP32 core 3.3.x or newer with NAPT, ArduinoJson 7.x, WebSockets by Markus Sattler (Links2004).
+ * v22 / native STOMP, Centrifugo, optional HTTPS polling + native Nostr + independent broker transports / multi-network profiles + auto failover / 20-second boot setup window / TTY setup UI / SDK CA bundle / relay diagnostics / persistent captive detection / always-open recoverable setup / MAC-bound cryptographic identity / open initial setup AP / bounded native TCP setup server / heap-adaptive peers + flash roster / phone-assisted captive portal / Arduino ESP32 core 3.3.x or newer with NAPT, ArduinoJson 7.x, WebSockets by Markus Sattler (Links2004).
  * Select a partition scheme with LittleFS (the data partition may be labeled spiffs).
  * Identity: HMAC-SHA256(private NVS seed, domain || factory eFuse MAC).
  * Upgrade from v5 or earlier rotates the TTY key once.
  * First boot: serial 115200, join TTY-NODE-<12 hex MAC> (always open, including recovery), captive portal or 192.168.4.1.
  * Upstream captive portal: enable temporary phone routing, rejoin setup AP,
  * personally authorize via browser, then verify TTY registration. No auto-accept.
- * Remote: tty.pointblankllc.com, raw 64 hex key, username = nickname, do not save SSH login.
+ * Remote: patched upstream TTY, raw 64 hex key; no Pointblank relay required.
+ * Included public MQTT/NATS/Nostr endpoints are TEST ONLY; replace via build config for production.
  * TTY relay v1 + Noise NNpsk0 + minimal terminal v1, NOT an SSH server.
  * Chat history persists in two bounded LittleFS files. Active peer roster in /peers.json.
  * Session encryption keys remain RAM-only. No shell, no GPIO or LAN proxy.
  * Serial: p = restart setup AP; s = status; k = show the TTY access key privately.
+ * Saved config: every boot opens setup for 20s; any AP station holds setup.
+ * Leaving the AP for 5s or selecting Use saved settings resumes the saved network.
+ * Up to 8 saved networks; visible SSIDs ranked by RSSI; retry when out of range.
+ * Explicit Connect tests the candidate before saving; Save for later is unverified.
+ * First-time setup stays open. Room access is global across profiles.
  * Setup closes on Finish or 5 min after confirmed relay registration/config save.
  * Prototype: compile and validate against hardware and current TTY frontend before deployment.
  */
+#define TTY_TEXT 0 // generator enables for STOMP or Centrifugo
+#define TTY_HTTP 0 // generator enables only for configured HTTPS routes
 #include <WiFi.h>
+#if TTY_HTTP
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#endif
 #include <strings.h>
 #include <AsyncUDP.h>
 #include <esp_heap_caps.h>
@@ -101,7 +113,49 @@ static bool fixSubnet();
 static bool startPortal(bool keepStation);
 static void closePortal();
 static void beginJoin();
+static void serviceBootSetup();
+static void cancelScan();
+static void startSavedSearch();
+static void waitSavedRetry();
+static void rankSaved(const int16_t *score,uint8_t count,uint8_t *order);
+static void serviceSavedSearch();
+static void tryNextSaved();
+static void resumeSaved();
+static bool operatorHold();
+static bool candidateDeparted();
+static bool canManageProfiles();
+static int profileIndex(const char *ssid);
+static bool loadProfiles();
+static void selectProfile(unsigned i);
+static bool readWifi(String &ssid,String &password);
 static void startTunnel();
+static void serviceTransport();
+static void brokerFeed(const uint8_t *data,size_t n);
+static bool brokerPublish(const char *id,uint8_t kind,const uint8_t *data,size_t n);
+static void brokerConnected();
+static bool brokerSend(uint8_t *data,size_t n);
+static bool mqttSend(uint8_t type,const uint8_t *body,size_t n);
+static size_t mqttString(uint8_t *dst,const String &s);
+static bool natsLine(const String &s);
+static void mqttPacket(uint8_t type,const uint8_t *data,size_t n);
+static void brokerReady();
+#if TTY_TEXT
+static bool textPublish(const String &topic,uint8_t kind,const uint8_t *data,size_t n);
+static void textConnected();
+static void textFeed(const uint8_t *data,size_t n);
+#endif
+#if TTY_HTTP
+static bool pollRequest(const char *method,const char *id,const uint8_t *body,size_t n,bool read);
+static void pollService();
+static void pollStop();
+#endif
+static void brokerReceive(const uint8_t *data,size_t n);
+static bool nostrTagged(const char *tag,const uint8_t *p,size_t n,uint8_t out[32]);
+static bool nostrKey();
+static bool nostrSign(const uint8_t msg[32],uint8_t sig[64]);
+static bool nostrEvent(const String &topic,const uint8_t *data,size_t n,bool probe);
+static void nostrConnected();
+static void nostrFeed(const uint8_t *data,size_t n);
 static bool enablePhoneNAT();
 static void probeInternet();
 static bool isAPClient();
@@ -114,7 +168,31 @@ static void setupHttp();
 void setup();
 void loop();
 
-static const char HOST[]="tty-relay.pointblankllc.com";
+// Generated provider registry; shared with the patched TTY frontend.
+enum RouteKind : uint8_t { MQTT_ROUTE, NATS_ROUTE, RELAY_ROUTE, NOSTR_ROUTE, STOMP_ROUTE, CENTRIFUGO_ROUTE, HTTP_ROUTE };
+struct RouteConfig { RouteKind kind; const char *host; uint16_t port; const char *path; };
+// BEGIN TTY MESH PROVIDERS (generated by configure.py)
+static const RouteConfig ROUTES[]={
+  {MQTT_ROUTE,"broker.emqx.io",8084,"/mqtt"},
+  {NATS_ROUTE,"demo.nats.io",8443,"/"},
+  {MQTT_ROUTE,"broker.hivemq.com",8884,"/mqtt"},
+  {NOSTR_ROUTE,"relay.nostr.net",443,"/"},
+  {MQTT_ROUTE,"mqtt.eclipseprojects.io",443,"/mqtt"},
+  {NOSTR_ROUTE,"nos.lol",443,"/"},
+  {MQTT_ROUTE,"test.mosquitto.org",8081,"/"},
+  {NOSTR_ROUTE,"relay.damus.io",443,"/"},
+  {MQTT_ROUTE,"broker.connectmq.com",8084,"/mqtt"},
+};
+// END TTY MESH PROVIDERS
+static constexpr unsigned ROUTE_COUNT=sizeof(ROUTES)/sizeof(ROUTES[0]);
+static unsigned routeIndex=0;
+static String routeCacheId;
+static uint32_t routeBlockedUntil[ROUTE_COUNT]{};
+static uint32_t routeAt=0,routeRetryAt=0,brokerPingAt=0;
+static bool routeFailed=false,routeRetry=false,brokerPingPending=false;
+static uint8_t brokerStage=0;
+static size_t brokerUsed=0;
+static uint8_t brokerInput[4096];
 static const char *OLD="/chat.old", *LOG="/chat.log";
 static constexpr unsigned PEERS=32, LINE=205, RECORDS=256, REPLAY=32, FRAME=2048;
 static constexpr size_t HEAP_RESERVE=48*1024, LARGE_BLOCK_RESERVE=16*1024;
@@ -125,7 +203,18 @@ static constexpr uint32_t ITER=100000, CFG_MAGIC=0x54545931;
 extern const uint8_t ttyCABundleStart[] asm("_binary_x509_crt_bundle_start");
 extern const uint8_t ttyCABundleEnd[] asm("_binary_x509_crt_bundle_end");
 
+// Retain the legacy layout for in-place migration and the active room config.
 struct Config { uint32_t magic; char ssid[33], wifi[65]; uint8_t locked, salt[16], verifier[32]; } cfg{};
+static constexpr uint8_t MAX_PROFILES=8;
+static constexpr uint32_t PROFILES_MAGIC=0x54545031;
+struct WifiProfile { char ssid[33], wifi[65]; };
+struct ProfileStore {
+  uint32_t magic; uint8_t count, locked, salt[16], verifier[32];
+  WifiProfile entries[MAX_PROFILES];
+};
+static ProfileStore profiles{};
+static bool commitProfile(const Config &c);
+static bool persistProfiles(const ProfileStore &next);
 struct Peer {
   char id[33], name[25], line[LINE+1];
   uint8_t rx[32], tx[32], stage, failures;
@@ -227,7 +316,7 @@ class TinyHttp {
   struct Route { const char *path; Method method; Handler fn; };
   WiFiServer server;
   WiFiClient socket;
-  Route routes[8]{};
+  Route routes[11]{};
   Handler fallback=nullptr;
   size_t routeCount=0;
   bool active=false, cr=false, http11=false, hasLength=false, formType=false, hasType=false, sent=false, headOnly=false;
@@ -382,7 +471,7 @@ public:
 };
 Preferences prefs; TinyHttp http(80); AsyncUDP dns; DiagnosticWebSocket ws;
 uint8_t seed[32], psk[32];
-String keyHex, address, headers, path, apName, csrf;
+String keyHex, address, headers, path, apName, csrf, meshTopic;
 bool portal=false, tunnel=false, relayReady=false, fsOK=false, allowPeers=false;
 uint32_t joinAt=0, authAt=0;
 bool authUsed=false;
@@ -397,6 +486,19 @@ static String b64url(const uint8_t *p,size_t n){uint8_t b[64];size_t l=0;if(mbed
 static String digestHex(const String &s){uint8_t b[32];if(!hash(s.c_str(),s.length(),b))return "";return hex(b,32);}
 static bool equal(const uint8_t *a,const uint8_t *b,size_t n){volatile uint8_t v=0;while(n--)v|=*a++^*b++;return v==0;}
 static bool validId(const char *s){if(!s||strlen(s)!=32)return false;for(int i=0;i<32;i++)if(!((s[i]>='0'&&s[i]<='9')||(s[i]>='a'&&s[i]<='f')))return false;return true;}
+static String routeIdentity(unsigned index){
+  const auto &r=ROUTES[index];
+  return digestHex(String((unsigned)r.kind)+":"+r.host+":"+String(r.port)+":"+r.path);
+}
+static void restoreRoute(){
+  routeCacheId=prefs.getString("last-route","");
+  if(routeCacheId.length()!=64)return;
+  for(unsigned i=0;i<ROUTE_COUNT;i++)if(routeIdentity(i)==routeCacheId){routeIndex=i;break;}
+}
+static void rememberRoute(){
+  String id=routeIdentity(routeIndex);
+  if(id!=routeCacheId&&id.length()==64&&prefs.putString("last-route",id)==id.length())routeCacheId=id;
+}
 static bool deriveIdentity(){
   uint8_t mac[6], root[32]{}, r[32]{};
   // Read the factory base MAC from eFuse, not a mutable interface MAC.
@@ -422,6 +524,7 @@ static bool deriveIdentity(){
     wipe(psk,sizeof psk);return false;
   }
   path="/v1/host/"+address;
+  meshTopic="tty.esp.v1."+lookup;
   // WebSocketsClient appends CRLF itself; do not terminate the header block early.
   headers="X-TTY-Registration: "+reg+"\r\nX-TTY-Admission: "+admission+"\r\nX-TTY-Lookup: "+lookup;
   keyHex=hex(psk,sizeof psk);
@@ -470,7 +573,10 @@ static bool noise(Peer &p,const uint8_t *msg,uint8_t reply[48]){
 static void drop(Peer &p,bool notify){
   if(p.stage==4)rosterDirty=true;
   char id[33];memcpy(id,p.id,sizeof id);wipe(&p,sizeof p);
-  if(notify&&id[0]&&ws.isConnected()){String s="{\"type\":\"close\",\"id\":\""+String(id)+"\"}";ws.sendTXT(s);}
+  if(notify&&id[0]&&ws.isConnected()){
+    if(ROUTES[routeIndex].kind==RELAY_ROUTE){String s="{\"type\":\"close\",\"id\":\""+String(id)+"\"}";ws.sendTXT(s);}
+    else brokerPublish(id,2,nullptr,0);
+  }
 }
 static Peer *allocatePeer(){
   // Never recycle a wiped object until the callback stack has unwound.
@@ -497,7 +603,11 @@ static void saveRoster(){
 }
 static void clearPeers(){for(auto *p:peers)if(p&&p->id[0])drop(*p,false);}
 static Peer *findPeer(const char *id){for(auto *p:peers)if(p&&p->id[0]&&!strcmp(p->id,id))return p;return nullptr;}
-static bool wire(Peer &p,const uint8_t *data,size_t n){if(n>FRAME+17)return false;static uint8_t buf[32+FRAME+17];memcpy(buf,p.id,32);memcpy(buf+32,data,n);return ws.sendBIN(buf,n+32);}
+static bool wire(Peer &p,const uint8_t *data,size_t n){
+  if(n>FRAME+16)return false;
+  if(ROUTES[routeIndex].kind!=RELAY_ROUTE)return brokerPublish(p.id,1,data,n);
+  static uint8_t buf[32+FRAME+16];memcpy(buf,p.id,32);memcpy(buf+32,data,n);return ws.sendBIN(buf,n+32);
+}
 static bool secure(Peer &p,uint8_t type,const char *s,size_t n){
   if(!p.id[0]||p.ti==UINT32_MAX||n>FRAME-1)return false;
   static uint8_t plain[FRAME],cipher[FRAME+16];plain[0]=type;memcpy(plain+1,s,n);
@@ -579,9 +689,335 @@ static void onFrame(uint8_t *data,size_t n){
   if(!gcm(false,p->rx,p->ri,nullptr,0,data,k,plain,data+k)){drop(*p);return;}++p->ri;
   if(plain[0]==0)handleControl(*p,(const char*)plain+1,k-1);else if(plain[0]==1&&p->stage>=3)terminalBytes(*p,plain+1,k-1);else drop(*p);wipe(plain,k);
 }
+
+// NIP-01 ephemeral event transport. Independent random signing key, never the Noise PSK.
+// BIP340 signing via mbedTLS secp256k1 with fresh auxiliary randomness per event.
+static uint8_t nostrSecret[32],nostrPub[32];
+static String nostrProbe;
+static char nostrSeen[16][65]{};static unsigned nostrSeenAt=0;
+static constexpr unsigned NOSTR_KIND=25081;
+static bool nostrTagged(const char *tag,const uint8_t *p,size_t n,uint8_t out[32]){
+  uint8_t t[32],buf[160];if(n>96||!hash(tag,strlen(tag),t))return false;
+  memcpy(buf,t,32);memcpy(buf+32,t,32);memcpy(buf+64,p,n);
+  bool ok=hash(buf,64+n,out);wipe(buf,sizeof buf);wipe(t,sizeof t);return ok;
+}
+static bool nostrKey(){
+  mbedtls_ecp_group g;mbedtls_ecp_point q;mbedtls_mpi d;
+  mbedtls_ecp_group_init(&g);mbedtls_ecp_point_init(&q);mbedtls_mpi_init(&d);
+  uint8_t p[65];size_t len=0;int rc=mbedtls_ecp_group_load(&g,MBEDTLS_ECP_DP_SECP256K1);
+  if(!rc)rc=mbedtls_ecp_gen_keypair(&g,&d,&q,rng,nullptr);
+  if(!rc)rc=mbedtls_ecp_point_write_binary(&g,&q,MBEDTLS_ECP_PF_UNCOMPRESSED,&len,p,sizeof p);
+  if(!rc&&len!=65)rc=-1;
+  if(!rc&&(p[64]&1))rc=mbedtls_mpi_sub_mpi(&d,&g.N,&d);
+  if(!rc)rc=mbedtls_mpi_write_binary(&d,nostrSecret,32);
+  if(!rc)memcpy(nostrPub,p+1,32);
+  mbedtls_mpi_free(&d);mbedtls_ecp_point_free(&q);mbedtls_ecp_group_free(&g);wipe(p,sizeof p);
+  return !rc;
+}
+static bool nostrSign(const uint8_t msg[32],uint8_t sig[64]){
+  mbedtls_ecp_group g;mbedtls_ecp_point q;mbedtls_mpi d,k,e,s;
+  mbedtls_ecp_group_init(&g);mbedtls_ecp_point_init(&q);
+  mbedtls_mpi_init(&d);mbedtls_mpi_init(&k);mbedtls_mpi_init(&e);mbedtls_mpi_init(&s);
+  uint8_t buf[96],aux[32],digest[32],p[65];size_t len=0;
+  rng(nullptr,aux,32);
+  int rc=mbedtls_ecp_group_load(&g,MBEDTLS_ECP_DP_SECP256K1);
+  if(!rc)rc=mbedtls_mpi_read_binary(&d,nostrSecret,32);
+  if(!rc&&!nostrTagged("BIP0340/aux",aux,32,digest))rc=-1;
+  if(!rc){for(unsigned i=0;i<32;i++)buf[i]=nostrSecret[i]^digest[i];memcpy(buf+32,nostrPub,32);memcpy(buf+64,msg,32);if(!nostrTagged("BIP0340/nonce",buf,96,digest))rc=-1;}
+  if(!rc)rc=mbedtls_mpi_read_binary(&k,digest,32);
+  if(!rc)rc=mbedtls_mpi_mod_mpi(&k,&k,&g.N);
+  if(!rc&&mbedtls_mpi_cmp_int(&k,0)==0)rc=-1;
+  if(!rc)rc=mbedtls_ecp_mul(&g,&q,&k,&g.G,rng,nullptr);
+  if(!rc)rc=mbedtls_ecp_point_write_binary(&g,&q,MBEDTLS_ECP_PF_UNCOMPRESSED,&len,p,sizeof p);
+  if(!rc&&len!=65)rc=-1;
+  if(!rc&&(p[64]&1))rc=mbedtls_mpi_sub_mpi(&k,&g.N,&k);
+  if(!rc){memcpy(sig,p+1,32);memcpy(buf,sig,32);memcpy(buf+32,nostrPub,32);memcpy(buf+64,msg,32);if(!nostrTagged("BIP0340/challenge",buf,96,digest))rc=-1;}
+  if(!rc)rc=mbedtls_mpi_read_binary(&e,digest,32);
+  if(!rc)rc=mbedtls_mpi_mod_mpi(&e,&e,&g.N);
+  if(!rc)rc=mbedtls_mpi_mul_mpi(&s,&e,&d);
+  if(!rc)rc=mbedtls_mpi_add_mpi(&s,&s,&k);
+  if(!rc)rc=mbedtls_mpi_mod_mpi(&s,&s,&g.N);
+  if(!rc)rc=mbedtls_mpi_write_binary(&s,sig+32,32);
+  mbedtls_mpi_free(&s);mbedtls_mpi_free(&e);mbedtls_mpi_free(&k);mbedtls_mpi_free(&d);
+  mbedtls_ecp_point_free(&q);mbedtls_ecp_group_free(&g);
+  wipe(buf,sizeof buf);wipe(aux,sizeof aux);wipe(digest,sizeof digest);wipe(p,sizeof p);
+  if(rc)wipe(sig,64);return !rc;
+}
+static bool nostrEvent(const String &topic,const uint8_t *data,size_t n,bool probe){
+  if(n>FRAME+17)return false;
+  // Strictly base64 and ASCII topic, so the canonical NIP-01 JSON needs no escaping.
+  static uint8_t b64[2800];size_t len=0;
+  if(mbedtls_base64_encode(b64,sizeof b64,&len,data,n))return false;b64[len]=0;
+  String pub=hex(nostrPub,32),ts=String((unsigned long)time(nullptr)),kind=String(NOSTR_KIND);
+  String tags="[[\"t\",\""+topic+"\"]]",content=(const char*)b64;
+  String canonical="[0,\""+pub+"\","+ts+","+kind+","+tags+",\""+content+"\"]";
+  uint8_t id[32],sig[64];if(!hash(canonical.c_str(),canonical.length(),id)||!nostrSign(id,sig))return false;
+  String eventId=hex(id,32);if(probe)nostrProbe=eventId;
+  String event="[\"EVENT\",{\"id\":\""+eventId+"\",\"pubkey\":\""+pub+"\",\"created_at\":"+ts+",\"kind\":"+kind+",\"tags\":"+tags+",\"content\":\""+content+"\",\"sig\":\""+hex(sig,64)+"\"}]";
+  wipe(sig,sizeof sig);return ws.sendTXT(event);
+}
+static void nostrConnected(){
+  nostrProbe="";memset(nostrSeen,0,sizeof nostrSeen);nostrSeenAt=0;wipe(nostrSecret,32);
+  if(!nostrKey()){relayDiagnostic("Nostr unavailable: secp256k1 not supported");routeFailed=true;return;}
+  String req="[\"REQ\",\"tty\",{\"kinds\":["+String(NOSTR_KIND)+"],\"#t\":[\""+meshTopic+".in\"],\"limit\":0,\"since\":"+String((unsigned long)time(nullptr)-5)+"}]";
+  brokerStage=1;if(!ws.sendTXT(req))routeFailed=true;
+}
+static void nostrFeed(const uint8_t *data,size_t n){
+  if(n>4096)return;JsonDocument doc;
+  if(deserializeJson(doc,data,n,DeserializationOption::NestingLimit(6)))return;
+  const char *type=doc[0]|"";
+  if(!strcmp(type,"EOSE")&&brokerStage==1&&!strcmp(doc[1]|"","tty")){
+    brokerStage=2;uint8_t probe[16];rng(nullptr,probe,sizeof probe);
+    if(!nostrEvent(meshTopic+".probe",probe,sizeof probe,true))routeFailed=true;
+  }else if(!strcmp(type,"OK")){
+    if(!doc[2].is<bool>())return;
+    if(!doc[2].as<bool>()){relayDiagnostic("Nostr relay rejected an event; pausing this route");routeBlockedUntil[routeIndex]=millis()+900000;routeFailed=true;return;}
+    if(brokerStage==2&&nostrProbe==String(doc[1]|""))brokerReady();
+  }else if(!strcmp(type,"CLOSED")||!strcmp(type,"AUTH")){
+    relayDiagnostic("Nostr relay requires unsupported policy/authentication");routeBlockedUntil[routeIndex]=millis()+900000;routeFailed=true;
+  }else if(!strcmp(type,"EVENT")&&brokerStage==3&&!strcmp(doc[1]|"","tty")){
+    JsonObject e=doc[2].as<JsonObject>();if(e["kind"].as<unsigned>()!=NOSTR_KIND)return;
+    unsigned long ts=e["created_at"].as<unsigned long>(),now=time(nullptr);
+    if(ts+120<now||ts>now+120)return;
+    bool matched=false;String target=meshTopic+".in";
+    for(JsonArray tag:e["tags"].as<JsonArray>()){if(!strcmp(tag[0]|"","t")&&target==String(tag[1]|""))matched=true;}
+    if(!matched)return;
+    const char *eid=e["id"]|"";if(strlen(eid)!=64||strspn(eid,"0123456789abcdef")!=64)return;
+    for(unsigned i=0;i<16;i++)if(!strcmp(nostrSeen[i],eid))return;
+    const char *b=e["content"]|"";size_t l=strlen(b),out=0;
+    static uint8_t decoded[33+FRAME+16];
+    if(l>2800||mbedtls_base64_decode(decoded,sizeof decoded,&out,(const uint8_t*)b,l))return;
+    // Ignore unauthenticated close signaling; authenticated Noise bye or idle expiry closes peers.
+    if(out>=33&&decoded[32]==1){strcpy(nostrSeen[nostrSeenAt++%16],eid);brokerReceive(decoded,out);}
+  }
+}
+
+#if TTY_TEXT
+// STOMP 1.2 and Centrifugo JSON adapters. Base64 text avoids embedded NULs.
+static bool textPublish(const String &topic,uint8_t kind,const uint8_t *data,size_t n){
+  static uint8_t raw[FRAME+17],out[2800];
+  if(n>FRAME+16)return false;raw[0]=kind;if(n)memcpy(raw+1,data,n);
+  size_t len=0;if(mbedtls_base64_encode(out,sizeof out,&len,raw,n+1)||len>=sizeof out)return false;out[len]=0;
+  if(ROUTES[routeIndex].kind==STOMP_ROUTE){
+    String h="SEND\ndestination:/topic/"+topic+"\ncontent-type:text/plain\ncontent-length:"+String((unsigned)len)+"\n\n";
+    h+=(const char*)out;return ws.sendTXT((uint8_t*)h.c_str(),h.length()+1);
+  }
+  static unsigned seq=3;String msg="{\"id\":"+String(seq++)+",\"publish\":{\"channel\":\""+topic+"\",\"data\":{\"b\":\""+String((char*)out)+"\"}}}";
+  return ws.sendTXT(msg);
+}
+static void textConnected(){
+  brokerUsed=0;brokerStage=1;
+  if(ROUTES[routeIndex].kind==STOMP_ROUTE){
+    const char *msg="STOMP\naccept-version:1.2\nhost:/\nheart-beat:0,0\n\n";
+    if(!ws.sendTXT((uint8_t*)msg,strlen(msg)+1))routeFailed=true;
+  }else if(!ws.sendTXT("{\"id\":1,\"connect\":{}}"))routeFailed=true;
+}
+static void textDecode(const char *b,size_t len){
+  static uint8_t raw[33+FRAME+16];size_t n=0;
+  if(len>2800||mbedtls_base64_decode(raw,sizeof raw,&n,(const uint8_t*)b,len))return;
+  brokerReceive(raw,n);
+}
+static void stompFrame(char *s,size_t n){
+  char *body=strstr(s,"\n\n");if(!body)return;
+  *body=0;body+=2;
+  if(!strncmp(s,"CONNECTED\n",10)&&brokerStage==1){
+    String msg="SUBSCRIBE\nid:tty\ndestination:/topic/"+meshTopic+".in\nack:auto\nreceipt:tty\n\n";
+    brokerStage=2;if(!ws.sendTXT((uint8_t*)msg.c_str(),msg.length()+1))routeFailed=true;
+  }else if(!strncmp(s,"RECEIPT\n",8)&&brokerStage==2&&strstr(s,"\nreceipt-id:tty"))brokerReady();
+  else if(!strncmp(s,"ERROR",5))routeFailed=true;
+  else if(!strncmp(s,"MESSAGE\n",8)&&brokerStage==3){
+    String dest="\ndestination:/topic/"+meshTopic+".in";
+    char *at=strstr(s,dest.c_str());
+    if(at&&(at[dest.length()]=='\n'||at[dest.length()]==0))textDecode(body,n-(body-s));
+  }
+}
+static void centrifugoFrame(const char *s,size_t n){
+  JsonDocument doc;if(deserializeJson(doc,s,n,DeserializationOption::NestingLimit(8)))return;
+  if(doc.size()==0){if(!ws.sendTXT("{}"))routeFailed=true;return;}
+  if(!doc["error"].isNull()){routeFailed=true;return;}
+  unsigned id=doc["id"]|0;
+  if(id==1&&brokerStage==1&&!doc["connect"].isNull()){
+    brokerStage=2;String sub="{\"id\":2,\"subscribe\":{\"channel\":\""+meshTopic+".in\"}}";if(!ws.sendTXT(sub))routeFailed=true;
+  }else if(id==2&&brokerStage==2&&!doc["subscribe"].isNull())brokerReady();
+  else if(brokerStage==3&&String(doc["push"]["channel"]|"")==meshTopic+".in"){
+    const char *b=doc["push"]["pub"]["data"]["b"]|"";textDecode(b,strlen(b));
+  }else if(!doc["push"]["disconnect"].isNull()||!doc["push"]["unsubscribe"].isNull())routeFailed=true;
+}
+static void textFeed(const uint8_t *data,size_t n){
+  if(n>sizeof brokerInput-brokerUsed-1){routeFailed=true;return;}
+  memcpy(brokerInput+brokerUsed,data,n);brokerUsed+=n;
+  if(ROUTES[routeIndex].kind==STOMP_ROUTE){
+    while(brokerUsed){
+      if(brokerInput[0]=='\n'||brokerInput[0]=='\r'){--brokerUsed;memmove(brokerInput,brokerInput+1,brokerUsed);continue;}
+      uint8_t *end=(uint8_t*)memchr(brokerInput,0,brokerUsed);if(!end)return;
+      size_t len=end-brokerInput;size_t w=0;for(size_t j=0;j<len;j++)if(brokerInput[j]!='\r')brokerInput[w++]=brokerInput[j];brokerInput[w]=0;stompFrame((char*)brokerInput,w);
+      brokerUsed-=len+1;memmove(brokerInput,end+1,brokerUsed);
+    }
+  }else{
+    // JSON messages are newline-separated within each complete WebSocket message.
+    size_t start=0;brokerInput[brokerUsed]=0;
+    for(size_t i=0;i<=brokerUsed;i++)if(i==brokerUsed||brokerInput[i]=='\n'){
+      if(i>start)centrifugoFrame((char*)brokerInput+start,i-start);start=i+1;
+    }
+    brokerUsed=0;
+  }
+}
+#endif
+#if TTY_HTTP
+static WiFiClientSecure pollTLS;
+static uint32_t pollAt=0;
+static void pollStop(){pollTLS.stop();}
+static bool pollRequest(const char *method,const char *id,const uint8_t *body,size_t n,bool read){
+  const auto &r=ROUTES[routeIndex];
+  String url="https://"+String(r.host)+":"+String(r.port)+String(r.path);
+  if(url.endsWith("/"))url.remove(url.length()-1);
+  url+="/v1/mesh/"+meshTopic+"/"+id;
+  HTTPClient client;client.setConnectTimeout(2500);client.setTimeout(2500);client.setReuse(true);
+  if(!client.begin(pollTLS,url))return false;
+  client.addHeader("Content-Type","application/octet-stream");
+  int status=client.sendRequest(method,(uint8_t*)body,n);
+  int size=client.getSize();bool ok=status==200&&size>=0&&size<=(int)(33+FRAME+16);
+  // Copy out before processing; Noise response may publish through another request.
+  static uint8_t incoming[33+FRAME+16];
+  if(ok&&size){if(!read||!client.getStreamPtr()||client.getStreamPtr()->readBytes(incoming,size)!=(size_t)size)ok=false;}
+  client.end();if(!ok){pollTLS.stop();return false;}
+  if(read&&size)brokerReceive(incoming,size);return true;
+}
+static void pollService(){
+  if(!relayReady){if(pollRequest("PUT","node",nullptr,0,false))brokerReady();else routeFailed=true;return;}
+  if((uint32_t)(millis()-pollAt)<350)return;pollAt=millis();
+  if(!pollRequest("GET","node",nullptr,0,true))routeFailed=true;
+}
+#endif
+
+// Direct broker transport. MQTT 3.1.1 QoS 0 and NATS core, over TLS WebSocket.
+// No retain, persistence or plaintext credentials/messages are sent to brokers.
+static bool brokerSend(uint8_t *data,size_t n){return ws.isConnected()&&ws.sendBIN(data,n);}
+static bool mqttSend(uint8_t type,const uint8_t *body,size_t n){
+  static uint8_t packet[FRAME+256];if(n>sizeof packet-5)return false;
+  size_t p=0;packet[p++]=type;size_t left=n;
+  do{uint8_t d=left%128;left/=128;packet[p++]=d|(left?128:0);}while(left);
+  if(n)memcpy(packet+p,body,n);return brokerSend(packet,p+n);
+}
+static size_t mqttString(uint8_t *dst,const String &s){
+  size_t n=s.length();dst[0]=n>>8;dst[1]=n;memcpy(dst+2,s.c_str(),n);return n+2;
+}
+static bool natsLine(const String &s){return brokerSend((uint8_t*)s.c_str(),s.length());}
+static bool brokerPublish(const char *id,uint8_t kind,const uint8_t *data,size_t n){
+  if(!relayReady||n>FRAME+16||!validId(id))return false;
+  const String topic=meshTopic+".out."+id;
+  static uint8_t body[FRAME+224];size_t p=0;
+#if TTY_TEXT
+  if(ROUTES[routeIndex].kind==STOMP_ROUTE||ROUTES[routeIndex].kind==CENTRIFUGO_ROUTE)return textPublish(topic,kind,data,n);
+#endif
+#if TTY_HTTP
+  if(ROUTES[routeIndex].kind==HTTP_ROUTE){
+    // Node messages carry destination ID in the HTTP body; server strips it.
+    memcpy(body,id,32);body[32]=kind;if(n)memcpy(body+33,data,n);
+    return pollRequest("POST","node",body,n+33,false);
+  }
+#endif
+  if(ROUTES[routeIndex].kind==NOSTR_ROUTE){
+    if(kind==2)return true;body[0]=kind;if(n)memcpy(body+1,data,n);return nostrEvent(topic,body,n+1,false);
+  }
+  if(ROUTES[routeIndex].kind==MQTT_ROUTE){
+    p=mqttString(body,topic);body[p++]=kind;if(n)memcpy(body+p,data,n);
+    return mqttSend(0x30,body,p+n);
+  }
+  String line="PUB "+topic+" "+String(n+1)+"\r\n";
+  p=line.length();if(p+n+3>sizeof body)return false;
+  memcpy(body,line.c_str(),p);body[p++]=kind;if(n)memcpy(body+p,data,n);p+=n;
+  body[p++]='\r';body[p++]='\n';return brokerSend(body,p);
+}
+static void brokerReceive(const uint8_t *data,size_t n){
+  if(!relayReady||!allowPeers||n<33||n>33+FRAME+16)return;
+  char id[33];memcpy(id,data,32);id[32]=0;if(!validId(id))return;
+  Peer *p=findPeer(id);uint8_t kind=data[32];data+=33;n-=33;
+  if(kind==2&&n==0){if(p)drop(*p,false);return;}
+  if(kind!=1||n<17)return;
+  if(!p){
+    if(n!=48)return;
+    // Bound unauthenticated handshake work; a public broker can always disrupt service.
+    static uint32_t lastOpen=0;static unsigned burst=0;
+    if(millis()-lastOpen>=1000){lastOpen=millis();burst=0;}if(burst++>=4)return;
+    p=allocatePeer();if(!p)return;strcpy(p->id,id);p->stage=1;p->last=millis();
+  }
+  static uint8_t frame[32+FRAME+16];memcpy(frame,id,32);memcpy(frame+32,data,n);
+  onFrame(frame,32+n);
+}
+static void brokerReady(){
+  brokerStage=3;relayReady=true;relayUpgradeAt=0;brokerPingAt=millis();brokerPingPending=false;
+  relayDiagnostic("ONLINE via "+String(ROUTES[routeIndex].host));
+}
+static void brokerConnected(){
+  brokerUsed=0;brokerStage=0;brokerPingPending=false;brokerPingAt=millis();
+  if(ROUTES[routeIndex].kind==NOSTR_ROUTE){nostrConnected();return;}
+#if TTY_TEXT
+  if(ROUTES[routeIndex].kind==STOMP_ROUTE||ROUTES[routeIndex].kind==CENTRIFUGO_ROUTE){textConnected();return;}
+#endif
+  if(ROUTES[routeIndex].kind==MQTT_ROUTE){
+    uint8_t body[40]={0,4,'M','Q','T','T',4,2,0,20};
+    String id="ett-"+randomHex(8);size_t p=10;p+=mqttString(body+p,id);
+    if(!mqttSend(0x10,body,p))routeFailed=true;
+    brokerStage=1;
+  } // NATS sends INFO first.
+}
+static void mqttPacket(uint8_t type,const uint8_t *data,size_t n){
+  if(type==0x20&&brokerStage==1){
+    if(n!=2||data[0]!=0||data[1]!=0){routeFailed=true;return;}
+    uint8_t body[112]={0,1};size_t p=2;p+=mqttString(body+p,meshTopic+".in");body[p++]=0;
+    brokerStage=2;if(!mqttSend(0x82,body,p))routeFailed=true;return;
+  }
+  if(type==0x90&&brokerStage==2){
+    if(n!=3||data[0]!=0||data[1]!=1||data[2]!=0){routeFailed=true;return;}
+    brokerReady();return;
+  }
+  if(type==0xd0&&n==0){brokerPingPending=false;return;}
+  // QoS 0, non-retained live traffic only; never replay old handshake packets.
+  if(type==0x30&&brokerStage==3&&n>=2){
+    size_t t=(size_t(data[0])<<8)|data[1];const String topic=meshTopic+".in";
+    if(t!=topic.length()||n<2+t||memcmp(data+2,topic.c_str(),t))return;
+    brokerReceive(data+2+t,n-2-t);return;
+  }
+}
+static void brokerFeed(const uint8_t *data,size_t n){
+  if(n>sizeof brokerInput-brokerUsed){routeFailed=true;return;}
+  memcpy(brokerInput+brokerUsed,data,n);brokerUsed+=n;
+  while(brokerUsed&&!routeFailed){
+    size_t consumed=0;
+    if(ROUTES[routeIndex].kind==MQTT_ROUTE){
+      if(brokerUsed<2)return;size_t p=1,len=0,mul=1;unsigned digits=0;uint8_t b;
+      do{if(p>=brokerUsed)return;b=brokerInput[p++];len+=(b&127)*mul;mul*=128;if(++digits>4||len>sizeof brokerInput-5){routeFailed=true;return;}}while(b&128);
+      if(brokerUsed<p+len)return;
+      mqttPacket(brokerInput[0],brokerInput+p,len);consumed=p+len;
+    }else{
+      size_t e=0;while(e+1<brokerUsed&&(brokerInput[e]!='\r'||brokerInput[e+1]!='\n'))e++;
+      if(e+1>=brokerUsed){if(brokerUsed>2048)routeFailed=true;return;}
+      if(e>2048){routeFailed=true;return;}
+      static char line[2049];memcpy(line,brokerInput,e);line[e]=0;consumed=e+2;
+      if(!strncmp(line,"INFO ",5)&&brokerStage==0){
+        brokerStage=2;
+        if(!natsLine("CONNECT {\"verbose\":false,\"pedantic\":false,\"lang\":\"esp\",\"version\":\"1\",\"protocol\":1,\"echo\":false}\r\nSUB "+meshTopic+".in 1\r\nPING\r\n"))routeFailed=true;
+      }else if(!strcmp(line,"PING")){if(!natsLine("PONG\r\n"))routeFailed=true;}
+      else if(!strcmp(line,"PONG")){if(brokerStage==2)brokerReady();brokerPingPending=false;}
+      else if(!strncmp(line,"-ERR",4)){routeFailed=true;}
+      else if(!strncmp(line,"MSG ",4)){
+        char subject[128];unsigned sid=0,size=0;char extra;
+        if(sscanf(line,"MSG %127s %u %u %c",subject,&sid,&size,&extra)!=3||sid!=1||size>33+FRAME+16){routeFailed=true;return;}
+        if(brokerUsed<consumed+size+2)return;
+        if(brokerInput[consumed+size]!='\r'||brokerInput[consumed+size+1]!='\n'){routeFailed=true;return;}
+        if(String(subject)==meshTopic+".in")brokerReceive(brokerInput+consumed,size);
+        consumed+=size+2;
+      }
+    }
+    if(consumed>brokerUsed){routeFailed=true;return;}
+    brokerUsed-=consumed;memmove(brokerInput,brokerInput+consumed,brokerUsed);
+  }
+}
 static void event(WStype_t t,uint8_t *data,size_t n){
   if(t==WStype_DISCONNECTED){
-    relayUpgradeAt=0;relayReady=false;allowPeers=false;clearPeers();
+    if(relayReady||brokerStage)routeFailed=true;
+    brokerStage=0;brokerUsed=0;relayUpgradeAt=0;relayReady=false;allowPeers=false;clearPeers();
     // Current arduinoWebSockets exposes the HTTP status in the reason; older
     // releases may supply no reason. Never log arbitrary remote payloads.
     String reason; if(data && n && n<=96){for(size_t i=0;i<n;i++)reason+=(char)data[i];}
@@ -597,7 +1033,23 @@ static void event(WStype_t t,uint8_t *data,size_t n){
       relayDiagnostic("Relay socket disconnected (no HTTP status reported)");
     return;
   }
-  if(t==WStype_CONNECTED){relayUpgradeAt=millis();relayDiagnostic("HTTP 101; waiting for registration ACK");relayReady=false;allowPeers=false;clearPeers();return;}
+  if(t==WStype_CONNECTED){
+    relayUpgradeAt=millis();relayDiagnostic("WebSocket connected; waiting for provider ACK");relayReady=false;allowPeers=false;clearPeers();
+    if(ROUTES[routeIndex].kind!=RELAY_ROUTE)brokerConnected();return;
+  }
+  if(ROUTES[routeIndex].kind==NOSTR_ROUTE){
+    if(t==WStype_TEXT)nostrFeed(data,n);else if(t==WStype_FRAGMENT_TEXT_START||t==WStype_FRAGMENT||t==WStype_FRAGMENT_FIN)routeFailed=true;return;
+  }
+#if TTY_TEXT
+  if(ROUTES[routeIndex].kind==STOMP_ROUTE||ROUTES[routeIndex].kind==CENTRIFUGO_ROUTE){
+    if(t==WStype_TEXT||t==WStype_BIN|| (ROUTES[routeIndex].kind==STOMP_ROUTE&&(t==WStype_FRAGMENT_TEXT_START||t==WStype_FRAGMENT_BIN_START||t==WStype_FRAGMENT||t==WStype_FRAGMENT_FIN)))textFeed(data,n);
+    else if(t==WStype_FRAGMENT_TEXT_START||t==WStype_FRAGMENT||t==WStype_FRAGMENT_FIN)routeFailed=true;return;
+  }
+#endif
+  if(ROUTES[routeIndex].kind!=RELAY_ROUTE){
+    if(t==WStype_BIN||t==WStype_TEXT||t==WStype_FRAGMENT_BIN_START||t==WStype_FRAGMENT_TEXT_START||t==WStype_FRAGMENT||t==WStype_FRAGMENT_FIN)brokerFeed(data,n);
+    return;
+  }
   if(t==WStype_BIN){onFrame(data,n);return;}
   if(t==WStype_FRAGMENT_BIN_START||t==WStype_FRAGMENT_TEXT_START||t==WStype_FRAGMENT||t==WStype_FRAGMENT_FIN){ws.disconnect();return;}
   if(t!=WStype_TEXT||n>128)return;JsonDocument d;if(deserializeJson(d,data,n))return;const char *type=d["type"]|"";
@@ -614,8 +1066,16 @@ static void event(WStype_t t,uint8_t *data,size_t n){
 // AP+STA provisioning: only the phone/operator accepts upstream network terms.
 // All setup access points are open, including recovery. NAT is never left on
 // after onboarding. No MAC spoofing, cookie copying, or automatic portal login.
-static constexpr uint32_t JOIN_TIMEOUT=45000, RELAY_TIMEOUT=60000,
+static constexpr uint32_t JOIN_TIMEOUT=45000, RELAY_TIMEOUT=60000+15000*ROUTE_COUNT,
   NAT_TIMEOUT=600000, FINISH_GRACE=300000, PROBE_PERIOD=20000;
+static constexpr uint32_t BOOT_WINDOW=20000, BOOT_LEAVE_GRACE=5000;
+static constexpr uint32_t AUTO_JOIN_TIMEOUT=20000, AUTO_RETRY=15000, AUTO_SCAN_TIMEOUT=15000;
+static bool autoManaged=false, autoScanning=false, autoWaiting=false;
+static uint32_t autoAt=0, candidateEmptyAt=0;
+static bool candidateEmpty=false;
+static uint8_t autoOrder[MAX_PROFILES]{}, autoCount=0, autoCursor=0;
+static bool bootWindow=false, bootHeld=false, bootEmpty=false, wantResume=false;
+static uint32_t bootStarted=0, bootEmptyAt=0;
 static IPAddress apIP(192,168,4,1), apMask(255,255,255,0);
 static bool joining=false, hadIP=false, natOn=false, dnsOn=false, candidate=false;
 static bool wantJoin=false, wantNat=false, wantVerify=false, wantFinish=false;
@@ -627,7 +1087,66 @@ static int probeCode=0;
 static String note="Select a network to begin.";
 static Config pending{};
 static bool hasIP(){return WiFi.status()==WL_CONNECTED && WiFi.localIP()!=IPAddress(0,0,0,0);}
-static bool configured(){return cfg.magic==CFG_MAGIC&&cfg.ssid[0]&&cfg.locked<=1;}
+static bool configured(){return profiles.magic==PROFILES_MAGIC&&profiles.count>0&&profiles.count<=MAX_PROFILES;}
+static int profileIndex(const char *ssid){
+  for(unsigned i=0;i<profiles.count;i++)if(!strcmp(profiles.entries[i].ssid,ssid))return (int)i;
+  return -1;
+}
+static void selectProfile(unsigned i){
+  if(i>=profiles.count)return;
+  cfg.magic=CFG_MAGIC;cfg.locked=profiles.locked;
+  memcpy(cfg.salt,profiles.salt,sizeof cfg.salt);memcpy(cfg.verifier,profiles.verifier,sizeof cfg.verifier);
+  memcpy(cfg.ssid,profiles.entries[i].ssid,sizeof cfg.ssid);memcpy(cfg.wifi,profiles.entries[i].wifi,sizeof cfg.wifi);
+}
+static bool loadProfiles(){
+  const size_t n=prefs.getBytesLength("wifi-profiles");
+  if(n){
+    if(n!=sizeof profiles||prefs.getBytes("wifi-profiles",&profiles,sizeof profiles)!=sizeof profiles||
+       profiles.magic!=PROFILES_MAGIC||!profiles.count||profiles.count>MAX_PROFILES||profiles.locked>1){
+      wipe(&profiles,sizeof profiles);return false;
+    }
+    for(unsigned i=0;i<profiles.count;i++){
+      const auto &p=profiles.entries[i];
+      if(!p.ssid[0]||!memchr(p.ssid,0,sizeof p.ssid)||!memchr(p.wifi,0,sizeof p.wifi)){
+        wipe(&profiles,sizeof profiles);return false;
+      }
+      for(unsigned j=0;j<i;j++)if(!strcmp(p.ssid,profiles.entries[j].ssid)){wipe(&profiles,sizeof profiles);return false;}
+    }
+    selectProfile(0);return true;
+  }
+  // Older firmware stored one Wi-Fi and room settings in "config".
+  if(prefs.getBytesLength("config")!=sizeof cfg||prefs.getBytes("config",&cfg,sizeof cfg)!=sizeof cfg||
+     cfg.magic!=CFG_MAGIC||!cfg.ssid[0]||cfg.locked>1){
+    wipe(&cfg,sizeof cfg);return false;
+  }
+  cfg.ssid[32]=0;cfg.wifi[64]=0;
+  profiles.magic=PROFILES_MAGIC;profiles.count=1;profiles.locked=cfg.locked;
+  memcpy(profiles.salt,cfg.salt,sizeof cfg.salt);memcpy(profiles.verifier,cfg.verifier,sizeof cfg.verifier);
+  memcpy(profiles.entries[0].ssid,cfg.ssid,sizeof cfg.ssid);memcpy(profiles.entries[0].wifi,cfg.wifi,sizeof cfg.wifi);
+  // Preserve original NVS blob; the next profile mutation writes the new format.
+  Serial.println("Legacy Wi-Fi configuration migrated in memory.");
+  return true;
+}
+static bool persistProfiles(const ProfileStore &next){
+  if(prefs.putBytes("wifi-profiles",&next,sizeof next)!=sizeof next)return false;
+  profiles=next;return true;
+}
+static bool commitProfile(const Config &c){
+  ProfileStore next=profiles;
+  int i=profileIndex(c.ssid);
+  if(i<0){if(next.count>=MAX_PROFILES){wipe(&next,sizeof next);return false;}i=next.count++;}
+  next.magic=PROFILES_MAGIC;next.locked=c.locked;
+  memcpy(next.salt,c.salt,sizeof next.salt);memcpy(next.verifier,c.verifier,sizeof next.verifier);
+  memcpy(next.entries[i].ssid,c.ssid,sizeof c.ssid);memcpy(next.entries[i].wifi,c.wifi,sizeof c.wifi);
+  bool ok=persistProfiles(next);wipe(&next,sizeof next);return ok;
+}
+static bool operatorHold(){return portal&&(natOn||WiFi.softAPgetStationNum()>0);}
+static bool candidateDeparted(){
+  if(operatorHold()){candidateEmpty=false;return false;}
+  if(!candidateEmpty){candidateEmpty=true;candidateEmptyAt=millis();}
+  return (uint32_t)(millis()-candidateEmptyAt)>=BOOT_LEAVE_GRACE;
+}
+static bool canManageProfiles(){return configured()&&!candidate&&!joining&&!hasIP()&&!scanning&&!autoScanning&&!wantJoin;}
 static String setupURL(){return "http://"+apIP.toString()+"/";}
 static bool sameSubnet(IPAddress a,IPAddress b,IPAddress mask){return ((uint32_t)a&(uint32_t)mask)==((uint32_t)b&(uint32_t)mask);}
 static bool overlaps(IPAddress ap){return hasIP()&&(sameSubnet(ap,WiFi.localIP(),WiFi.subnetMask())||sameSubnet(ap,WiFi.localIP(),apMask));}
@@ -672,7 +1191,11 @@ static void startDNS(){
   dnsOn=dns.listen(bindIP,53);
   Serial.printf("Captive DNS: %s at %s\n",dnsOn?"ACTIVE":"FAILED",bindIP.toString().c_str());
 }
-static void stopTunnel(){if(tunnel){ws.disconnect();tunnel=false;}relayUpgradeAt=0;relayReady=false;allowPeers=false;clearPeers();}
+static void stopTunnel(){wipe(nostrSecret,32);if(tunnel){
+#if TTY_HTTP
+if(ROUTES[routeIndex].kind==HTTP_ROUTE)pollStop();else
+#endif
+ws.disconnect();tunnel=false;}routeFailed=false;routeRetry=false;brokerStage=0;brokerUsed=0;relayUpgradeAt=0;relayReady=false;allowPeers=false;clearPeers();}
 static void stopNAT(){if(natOn){WiFi.AP.enableNAPT(false);natOn=false;} }
 static bool apDNS(IPAddress resolver){return WiFi.softAPConfig(apIP,apIP,apMask,IPAddress(0,0,0,0),resolver);}
 static void localOnly(){stopNAT();stopDNS();if(portal){if(!apDNS(apIP))Serial.println("Setup DHCP/DNS config failed.");startDNS();}}
@@ -706,26 +1229,150 @@ static void closePortal(){
   WiFi.softAPdisconnect(true);WiFi.mode(WIFI_STA);
   Serial.println("Setup hotspot closed.");
 }
+static void cancelScan(){
+  if(scanning||autoScanning){esp_wifi_scan_stop();WiFi.scanDelete();}
+  scanning=autoScanning=false;wantScan=false;
+}
 static void beginJoin(){
-  if(scanning){WiFi.scanDelete();scanning=false;}
+  cancelScan();
   stopTunnel();localOnly();WiFi.setAutoReconnect(false);WiFi.disconnect(false,false);
-  WiFi.mode(portal?WIFI_AP_STA:WIFI_STA);WiFi.setMinSecurity(WIFI_AUTH_OPEN);
+  WiFi.mode(portal?WIFI_AP_STA:WIFI_STA);
   const Config &c=candidate?pending:cfg;
+  WiFi.setMinSecurity(c.wifi[0]?WIFI_AUTH_WPA_PSK:WIFI_AUTH_OPEN);
   WiFi.begin(c.ssid,c.wifi);joining=true;hadIP=false;seenReady=false;saveFailed=false;
   joinAt=millis();lastIPAt=joinAt;lastReadyAt=joinAt;probeCode=0;lastProbe=0;lastNtp=0;
-  WiFi.setAutoReconnect(true);note="Joining upstream Wi-Fi...";
+  WiFi.setAutoReconnect(!autoManaged);note="Joining upstream Wi-Fi: "+String(c.ssid);
+  Serial.printf("Joining Wi-Fi: %s (%s)\n",c.ssid,autoManaged?"saved":"manual");
+}
+// Nonblocking boot gate. Do not use browser unload events; an associated
+// phone may have backgrounded or closed its captive mini-browser.
+static void serviceBootSetup(){
+  if(!bootWindow)return;
+  // A submitted configuration owns the normal provisioning flow from here.
+  if(wantJoin){bootWindow=false;wantResume=false;return;}
+  const uint32_t now=millis();
+  const bool occupied=portal&&WiFi.softAPgetStationNum()>0;
+  if(occupied){
+    if(!bootHeld){
+      bootHeld=true;note="Setup held. Edit settings, use saved networks, or leave setup Wi-Fi.";
+      Serial.println("Boot setup held by a connected station.");
+    }
+    bootEmpty=false;
+  }else if(bootHeld&&!bootEmpty){bootEmpty=true;bootEmptyAt=now;}
+  const bool expired=!bootHeld&&(uint32_t)(now-bootStarted)>=BOOT_WINDOW;
+  const bool departed=bootHeld&&bootEmpty&&(uint32_t)(now-bootEmptyAt)>=BOOT_LEAVE_GRACE;
+  if(!wantResume&&!expired&&!departed)return;
+  resumeSaved();
+}
+// Scan-visible profiles first (highest RSSI first); hidden or unseen saved
+// SSIDs are then probed directly, never arbitrary/open unsaved networks.
+static void rankSaved(const int16_t *score,uint8_t count,uint8_t *order){
+  for(unsigned i=0;i<count;i++)order[i]=i;
+  for(unsigned i=1;i<count;i++){
+    uint8_t item=order[i];unsigned j=i;
+    while(j&&score[order[j-1]]<score[item]){order[j]=order[j-1];j--;}
+    order[j]=item;
+  }
+}
+static void waitSavedRetry(){
+  stopTunnel();localOnly();WiFi.setAutoReconnect(false);WiFi.disconnect(false,false);
+  joining=hadIP=false;autoWaiting=true;autoAt=millis();
+  if(!portal)startPortal(false);
+  note="No usable saved network yet. Retrying automatically when setup Wi-Fi is idle.";
+}
+static void tryNextSaved(){
+  if(operatorHold()||autoCursor>=autoCount){waitSavedRetry();return;}
+  selectProfile(autoOrder[autoCursor++]);beginJoin();
+}
+static void serviceSavedSearch(){
+  if(!autoManaged||candidate||bootWindow)return;
+  if(autoScanning){
+    int n=WiFi.scanComplete();
+    if(n==WIFI_SCAN_RUNNING&&(uint32_t)(millis()-autoAt)<AUTO_SCAN_TIMEOUT)return;
+    if(n==WIFI_SCAN_RUNNING){esp_wifi_scan_stop();n=-1;}
+    int16_t score[MAX_PROFILES];for(unsigned i=0;i<MAX_PROFILES;i++)score[i]=-32768;
+    bool visible=false;
+    for(int i=0;i<n;i++){
+      const String ssid=WiFi.SSID(i);int p=profileIndex(ssid.c_str());if(p<0)continue;
+      // Do not prefer an open lookalike for a password-protected profile.
+      bool open=WiFi.encryptionType(i)==WIFI_AUTH_OPEN;
+      if(open!=(profiles.entries[p].wifi[0]==0))continue;
+      int16_t r=WiFi.RSSI(i);if(r>score[p])score[p]=r;visible=true;
+    }
+    autoCount=profiles.count;autoCursor=0;rankSaved(score,autoCount,autoOrder);
+    WiFi.scanDelete();autoScanning=false;
+    if(!visible&&!portal)startPortal(false);
+    tryNextSaved();
+  }else if(autoWaiting&&!operatorHold()&&!scanning&&(uint32_t)(millis()-autoAt)>=AUTO_RETRY){
+    startSavedSearch();
+  }
+}
+static void startSavedSearch(){
+  cancelScan();stopTunnel();localOnly();WiFi.setAutoReconnect(false);WiFi.disconnect(false,false);
+  joining=hadIP=false;seenReady=false;autoManaged=true;autoWaiting=false;autoCount=autoCursor=0;
+  WiFi.mode(portal?WIFI_AP_STA:WIFI_STA);
+  if(operatorHold()){waitSavedRetry();return;}
+  WiFi.scanDelete();autoAt=millis();int n=WiFi.scanNetworks(true,true);
+  autoScanning=n==WIFI_SCAN_RUNNING||n>=0;
+  note="Scanning for saved Wi-Fi networks...";
+  if(!autoScanning){
+    // Driver refused the scan: still try saved credentials directly.
+    autoCount=profiles.count;for(unsigned i=0;i<autoCount;i++)autoOrder[i]=i;
+    tryNextSaved();
+  }
+}
+static void resumeSaved(){
+  bootWindow=false;wantResume=false;candidate=false;saveFailed=false;wipe(&pending,sizeof pending);
+  cancelScan();Serial.println("Selecting a saved Wi-Fi network.");
+  if(portal)closePortal();
+  startSavedSearch();
 }
 static void startTunnel(){
-  relayUpgradeAt=0;
+  relayUpgradeAt=0;routeAt=millis();routeFailed=false;brokerStage=0;brokerUsed=0;
   const size_t bundleSize=(uintptr_t)ttyCABundleEnd-(uintptr_t)ttyCABundleStart;
   if(!bundleSize||esp_crt_bundle_set(ttyCABundleStart,bundleSize)!=ESP_OK){
-    relayDiagnostic("SDK CA bundle unavailable or invalid; TLS not attempted");return;
+    relayDiagnostic("SDK CA bundle unavailable or invalid; TLS not attempted");routeFailed=true;return;
   }
-  relayDiagnostic("Starting authenticated TLS/WebSocket (SDK CA bundle)");
-  // ESP32 Arduino 3.3.x + arduinoWebSockets 2.7.x bundle API.
-  ws.beginSslWithBundle(HOST,443,path.c_str(),ttyCABundleStart,bundleSize,"");
-  ws.setExtraHeaders(headers.c_str());
-  ws.onEvent(event);ws.setReconnectInterval(10000);ws.enableHeartbeat(20000,5000,2);tunnel=true;
+  const auto &r=ROUTES[routeIndex];
+  relayDiagnostic("Trying provider "+String(r.host));
+#if TTY_HTTP
+  if(r.kind==HTTP_ROUTE){pollTLS.setCACertBundle(ttyCABundleStart,bundleSize);pollTLS.setHandshakeTimeout(3);tunnel=true;return;}
+#endif
+  static String target;target=r.path;
+  if(r.kind==RELAY_ROUTE){if(target.endsWith("/"))target.remove(target.length()-1);target+=path;}
+  ws.beginSslWithBundle(r.host,r.port,target.c_str(),ttyCABundleStart,bundleSize,r.kind==MQTT_ROUTE?"mqtt":r.kind==STOMP_ROUTE?"v12.stomp":"");
+  ws.setExtraHeaders(r.kind==RELAY_ROUTE?headers.c_str():"");
+  ws.onEvent(event);ws.setReconnectInterval(2000);ws.enableHeartbeat(20000,5000,2);tunnel=true;
+}
+static void serviceTransport(){
+  const uint32_t now=millis();
+  if(routeRetry&&(uint32_t)(now-routeRetryAt)<1500)return;
+  routeRetry=false;
+  if(!tunnel){
+    unsigned tried=0;
+    while(tried<ROUTE_COUNT&&routeBlockedUntil[routeIndex]&&(int32_t)(now-routeBlockedUntil[routeIndex])<0){routeIndex=(routeIndex+1)%ROUTE_COUNT;++tried;}
+    if(tried==ROUTE_COUNT)return;
+    routeBlockedUntil[routeIndex]=0;
+    startTunnel();
+  }
+  if(tunnel){
+#if TTY_HTTP
+    if(ROUTES[routeIndex].kind==HTTP_ROUTE)pollService();else
+#endif
+    ws.poll();
+  }
+  if(relayReady&&(ROUTES[routeIndex].kind==MQTT_ROUTE||ROUTES[routeIndex].kind==NATS_ROUTE)&&(uint32_t)(millis()-brokerPingAt)>=10000){
+    if(brokerPingPending)routeFailed=true;
+    else{
+      brokerPingAt=millis();brokerPingPending=true;
+      if(ROUTES[routeIndex].kind==MQTT_ROUTE){if(!mqttSend(0xc0,nullptr,0))routeFailed=true;}
+      else if(!natsLine("PING\r\n"))routeFailed=true;
+    }
+  }
+  if(routeFailed||(!relayReady&&(uint32_t)(millis()-routeAt)>=12000)){
+    stopTunnel();routeIndex=(routeIndex+1)%ROUTE_COUNT;routeRetry=true;routeRetryAt=millis();
+    relayDiagnostic("Switching independent rendezvous provider");
+  }
 }
 static bool enablePhoneNAT(){
   if(!portal||!hasIP()||relayReady){note="Phone authorization is not needed or upstream Wi-Fi is not connected.";return false;}
@@ -776,81 +1423,202 @@ static void accepted(){noCache();http.send(202,"text/plain","Accepted. Check con
 // Keep page source in ordinary C++ literals: Arduino auto-prototype generation
 // can misread raw HTML/JavaScript as C++ declarations.
 static const char PAGE[] PROGMEM=
-  "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>TTY NODE</title><style>body{font:"
-  "14px monospace;background:#111;color:#ddd;max-width:560px;margin:24px auto;padding:16px}input,select,button{box-sizing:border-box;width:100%;font:inherit;color:"
-  "inherit;background:#222;border:1px solid #666;padding:10px;margin:5px 0 13px}button{cursor:pointer}button:disabled{opacity:.4}h1{font-size:20px}h2{font-size:15p"
-  "x;border-top:1px solid #555;padding-top:14px}pre{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #666;padding:12px}a{color:#ddd}p{line-height:1.5}."
-  "muted{color:#aaa}[hidden]{display:none!important}</style><h1>TTY NODE / SETUP</h1><p>Setup Wi-Fi is open. Use only in a trusted location. Credentials are not protected over open Wi-Fi.</p><p>Permanent Relay key (treat as an access credential):</p><pre id=\"key\">Loadi"
-  "ng...</pre><button id=\"copy\">Copy address</button><h2>UPSTREAM WI-FI</h2><button id=\"scan\">Scan networks</button><select id=\"networks\" hidden><option value=\"\">C"
-  "hoose a discovered network</option></select><form id=\"cfg\"><label>Wi-Fi SSID<input name=\"ssid\" maxlength=\"32\" required autocomplete=\"off\"></label><label>Wi-Fi p"
-  "assword (blank for open networks)<input type=\"password\" name=\"wifi\" maxlength=\"64\" autocomplete=\"new-password\"></label><label>Chat access<select name=\"mode\"><op"
-  "tion value=\"keep\">Keep existing room settings (if configured)</option><option value=\"locked\">Password protected</option><option value=\"open\">Open to anyone hold"
-  "ing Relay key</option></select></label><label>New room password (8-64 ASCII characters, if changing to protected)<input type=\"password\" name=\"room\" maxlength=\"6"
-  "4\" autocomplete=\"new-password\"></label><button>Connect and save when online</button></form><h2>CONNECTION STATUS</h2><pre id=\"status\">Connecting to setup portal"
-  "...</pre><p id=\"note\"></p><section id=\"assist\" hidden><h2>PHONE-ASSISTED NETWORK LOGIN</h2><p>Use only on networks that permit the node to connect. This tempora"
-  "rily routes your phone through the node so you can personally accept the upstream terms. No automatic acceptance.</p><button id=\"nat\">Enable phone routing (10 m"
-  "in)</button><div id=\"login\" hidden><p>Remain connected to this setup Wi-Fi. Disconnect and rejoin it once to refresh DHCP/DNS. Open the link in Safari/Chrome, n"
-  "ot the small captive popup. If necessary temporarily disable cellular data or VPN while logging in.</p><p><a href=\"http://neverssl.com/\" target=\"_blank\" rel=\"no"
-  "opener noreferrer\">Open upstream login page (HTTP trigger)</a></p><p>Complete the upstream portal and return to this page. If it did not open, use the phone's W"
-  "i-Fi network sign-in prompt or another plain HTTP site. Do not ignore HTTPS certificate warnings.</p><button id=\"stop\">Stop phone routing</button></div><button "
-  "id=\"verify\">Verify internet and relay</button></section><button id=\"finish\" hidden>Finish setup now</button><p class=\"muted\">Finish closes the setup hotspot. Otherwise it closes 5 minutes after"
-  " relay registration and configuration save. If it disappears after success, reconnect your phone to its usual network and open TTY. This address remains the s"
-  "ame. Serial command p restarts setup, even if the hotspot is already running.</p><script>\n"
-  "const $=id=>document.getElementById(id);let csrf='',init=false,busy=false;\n"
-  "async function post(path,body=new URLSearchParams()){body.set('csrf',csrf);const r=await fetch(path,{method:'POST',body,cache:'no-store'});if(!r.ok)throw Error("
-  "await r.text()||r.status);}\n"
-  "async function refresh(){try{const r=await fetch('/info',{cache:'no-store'});if(!r.ok)throw Error(r.status);const j=await r.json();csrf=j.csrf;$('key').textCont"
-  "ent=j.key;if(!init){$('cfg').ssid.value=j.ssid||'';$('cfg').mode.value=j.configured?'keep':'locked';init=true;}$('status').textContent='Wi-Fi: '+j.wifi+'\\nIP: '"
-  "+(j.ip||'-')+'\\nInternet probe: '+j.probe+'\\nClock: '+j.clock+'\\nTTY relay: '+j.relay+'\\nRelay detail: '+(j.relayDetail||'-')+'\\nConfig: '+j.config+'\\nPhone routing: '+j.nat;$('note').textContent=j.no"
-  "te;$('assist').hidden=!j.assist;$('nat').disabled=j.routing;$('login').hidden=!j.routing;$('finish').hidden=!j.finish;$('scan').disabled=!j.canScan;const ns=$('"
-  "networks');if(j.networks&&JSON.stringify(j.networks)!==ns.dataset.rows){ns.dataset.rows=JSON.stringify(j.networks);ns.replaceChildren(new Option('Choose a disco"
-  "vered network',''));for(const n of j.networks)ns.add(new Option(n.ssid+' ('+n.rssi+' dBm, '+(n.open?'open':'secured')+')',n.ssid));ns.hidden=!j.networks.length;"
-  "}}catch(e){$('note').textContent='Setup link interrupted. Rejoin TTY Wi-Fi and reload. Check serial s for status or p to restart the hotspot.';}}\n"
-  "async function act(path,b){if(busy)return;busy=true;try{await post(path,b);await refresh();}catch(e){$('note').textContent=String(e);}finally{busy=false;}}\n"
-  "$('scan').onclick=()=>act('/scan');$('networks').onchange=e=>{if(e.target.value)$('cfg').ssid.value=e.target.value;};$('cfg').onsubmit=e=>{e.preventDefault();ac"
-  "t('/save',new URLSearchParams(new FormData(e.target)));};$('nat').onclick=()=>act('/nat');$('stop').onclick=()=>act('/stop');$('verify').onclick=()=>act('/verif"
-  "y');$('finish').onclick=()=>act('/finish');$('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('key').textContent);}catch(e){const t=document."
-  "createRange();t.selectNodeContents($('key'));const s=getSelection();s.removeAllRanges();s.addRange(t);}};refresh();setInterval(refresh,2000);\n"
-  "</script></html>";
+  "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,minimum-scale="
+  "1,maximum-scale=1,user-scalable=no,viewport-fit=cover,interactive-widget=resizes-visual\">\n<meta name=\"color-scheme\" content=\"dark\"><meta nam"
+  "e=\"theme-color\" content=\"#000000\"><title>TTY | Setup</title>\n<style>\n:root{color-scheme:dark;--text:#f0f0f0;--muted:#9c9c9c;--edge:#292929;-"
+  "-strong:#515151;--surface:#0c0c0c;--hover:#1c1c1c;--green:#8cdda1;--amber:#e4bc74;--red:#ffabab;--r:10px;font:400 16px/1.4 system-ui,sans-se"
+  "rif;background:#000;color:var(--text);-webkit-text-size-adjust:100%;text-size-adjust:100%}\n*{box-sizing:border-box}html,body{margin:0;min-he"
+  "ight:100%;background:#000;overscroll-behavior:none;touch-action:pan-x pan-y}body{min-height:100vh;min-height:100dvh;display:flex;padding:max"
+  "(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left"
+  "))}\n[hidden]{display:none!important}.panel{margin:auto;width:min(100%,340px);min-width:0;display:grid;gap:8px;padding:12px;border:1px solid "
+  "var(--strong);border-radius:22px;background:#000}\nheader,.row{display:flex;align-items:center;gap:8px;min-width:0}header{justify-content:spa"
+  "ce-between;padding:0 3px 3px}h1{font-size:15px;font-weight:650;letter-spacing:.025em;margin:0;display:flex;align-items:center;gap:7px}h2,lab"
+  "el.legend{font-size:12px;font-weight:600;color:var(--muted);margin:0 3px}svg{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;"
+  "stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}\nbutton,input,select,a.action{font:inherit;color:inherit;touch-action:manipulati"
+  "on;-webkit-tap-highlight-color:transparent}button,input,select,a.action{width:100%;min-width:0;min-height:46px;border:1px solid var(--edge);"
+  "border-radius:var(--r);background:var(--surface);padding:0 12px;font-size:16px}button,a.action{font-weight:550;cursor:pointer;display:flex;a"
+  "lign-items:center;justify-content:center;gap:7px;text-align:center;text-decoration:none}button:disabled{opacity:.46;cursor:default}button:no"
+  "t(:disabled):active,a.action:active{background:#292929}button.primary{background:var(--hover);border-color:var(--strong)}input:focus,select:"
+  "focus{outline:none;border-color:#acacac}button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid #ccc;outline-offset:2px"
+  "}input::placeholder{color:var(--muted)}select{appearance:none;-webkit-appearance:none;padding-right:32px;text-overflow:ellipsis;background-i"
+  "mage:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%239c9c9c' stroke-width='1.5'"
+  "%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E\");background-size:16px;background-repeat:no-repeat;background-position:right 10px center}\n.icon{wi"
+  "dth:46px;height:46px;flex:none;padding:0}.keybox{display:flex;align-items:center;gap:8px;padding:8px 0 8px 10px;border:1px solid var(--edge)"
+  ";border-radius:var(--r);background:var(--surface)}#key{display:block;flex:1;min-width:0;overflow-wrap:anywhere;font:400 12px/1.45 ui-monospa"
+  "ce,SFMono-Regular,Consolas,monospace;user-select:all;-webkit-user-select:all}.keybox button{border:0;background:none;width:42px;height:42px;"
+  "min-height:42px}.stack,form{display:grid;gap:8px;min-width:0;margin:0}.hint{font-size:13px;color:var(--muted);margin:0 3px;overflow-wrap:any"
+  "where}.pill{display:flex;align-items:center;gap:5px;color:var(--muted);font-size:12px;white-space:nowrap}.dot{width:8px;height:8px;border-ra"
+  "dius:50%;background:#767676}.pill[data-state=connecting]{color:var(--amber)}.pill[data-state=connecting] .dot{background:var(--amber)}.pill["
+  "data-state=online]{color:var(--green)}.pill[data-state=online] .dot{background:var(--green)}.pill[data-state=error]{color:var(--red)}.pill[d"
+  "ata-state=error] .dot{background:var(--red)}\n.sep{border:0;border-top:1px solid var(--edge);margin:3px 0}details{border:1px solid var(--edge"
+  ");border-radius:var(--r);padding:0 10px;font-size:13px;color:var(--muted)}summary{cursor:pointer;min-height:40px;display:flex;align-items:ce"
+  "nter;justify-content:space-between;gap:8px;list-style:none;touch-action:manipulation}summary::-webkit-details-marker{display:none}summary sv"
+  "g{width:13px;height:13px}details[open] summary svg{transform:rotate(180deg)}dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px"
+  " 10px;margin:0 0 10px;font-size:12px}dt,dd{margin:0}dd{text-align:right;color:var(--text);overflow-wrap:anywhere}#error{color:var(--red)}#no"
+  "te{color:var(--muted)}#assist{display:grid;gap:8px}.status-note{padding:0 3px;overflow-wrap:anywhere}.status-note:empty{display:none}.small{"
+  "font-size:13px;min-height:40px}.reuse{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:13px;margin:0 3px;min-height:28px"
+  "}.reuse input{width:18px;height:18px;min-height:0;accent-color:#aaa;flex:none;padding:0}.spinner{width:13px;height:13px;border:1.5px solid #"
+  "515151;border-top-color:#f0f0f0;border-radius:50%;animation:spin .65s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}@media(pr"
+  "efers-reduced-motion:reduce){.spinner{animation:none}}\n</style></head><body>\n<main class=\"panel\" aria-labelledby=\"title\">\n<header><h1 id=\"ti"
+  "tle\"><svg viewBox=\"0 0 16 16\" aria-hidden=\"true\"><rect x=\"1.5\" y=\"2\" width=\"13\" height=\"12\" rx=\"2\"/><path d=\"m4 5 3 3-3 3m5 0h3\"/></svg>TTY "
+  "<span style=\"font-weight:400;color:var(--muted)\">/ setup</span></h1><span id=\"pill\" class=\"pill\" data-state=\"connecting\"><i class=\"dot\"></i>"
+  "<span id=\"state\" role=\"status\">Loading</span></span></header>\n<h2>Node address</h2><div class=\"keybox\"><code id=\"key\">Loading...</code><butt"
+  "on id=\"copy\" class=\"icon\" type=\"button\" aria-label=\"Copy node key\" title=\"Copy node key\"><svg viewBox=\"0 0 16 16\" aria-hidden=\"true\"><rect x"
+  "=\"5\" y=\"5\" width=\"9\" height=\"9\" rx=\"1.5\"/><path d=\"M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5\"/></svg></b"
+  "utton></div>\n<p class=\"hint\" id=\"keyHint\">Keep this key private.</p>\n<hr class=\"sep\">\n<div id=\"settings\" class=\"stack\">\n<h2>Network</h2>\n<di"
+  "v id=\"savedRow\" class=\"row\" hidden><select id=\"saved\" aria-label=\"Saved Wi-Fi networks\"><option value=\"\">Saved networks</option></select><bu"
+  "tton id=\"forget\" class=\"icon\" type=\"button\" aria-label=\"Forget selected saved network\" title=\"Forget selected network\" disabled><svg viewBox"
+  "=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M3 4h10M6 4V2h4v2M5 4l.5 10h5L11 4M7 7v4m2-4v4\"/></svg></button></div>\n<form id=\"cfg\" autocomplete="
+  "\"off\">\n<div class=\"row\"><input id=\"ssid\" name=\"ssid\" placeholder=\"Wi-Fi network\" aria-label=\"Wi-Fi network\" maxlength=\"32\" required autocapi"
+  "talize=\"off\" spellcheck=\"false\"><button id=\"scan\" class=\"icon\" type=\"button\" title=\"Scan Wi-Fi\" aria-label=\"Scan Wi-Fi\"><svg viewBox=\"0 0 16"
+  " 16\" aria-hidden=\"true\"><path d=\"M2 6a9 9 0 0 1 12 0M4 8.5a6 6 0 0 1 8 0M6 11a3 3 0 0 1 4 0\"/><circle cx=\"8\" cy=\"13.5\" r=\".65\" fill=\"current"
+  "Color\" stroke=\"none\"/></svg></button></div>\n<select id=\"networks\" aria-label=\"Discovered Wi-Fi networks\" hidden><option value=\"\">Choose netw"
+  "ork</option></select>\n<div class=\"row\"><input id=\"wifi\" name=\"wifi\" type=\"password\" placeholder=\"Wi-Fi password (if needed)\" aria-label=\"Wi-"
+  "Fi password\" maxlength=\"64\" autocomplete=\"new-password\"><button id=\"show\" class=\"icon\" type=\"button\" aria-label=\"Show Wi-Fi password\" aria-p"
+  "ressed=\"false\"><svg viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M1.5 8S4 4 8 4s6.5 4 6.5 4S12 12 8 12 1.5 8 1.5 8Z\"/><circle cx=\"8\" cy=\""
+  "8\" r=\"1.7\"/></svg></button></div>\n<label class=\"reuse\" id=\"reuseRow\" hidden><input type=\"checkbox\" id=\"reuse\" name=\"reuse\" value=\"1\">Use sav"
+  "ed Wi-Fi password</label>\n<h2>Chat access</h2><select id=\"mode\" name=\"mode\" aria-label=\"Chat access\"><option value=\"locked\">Password protect"
+  "ed</option><option value=\"open\">Anyone with node key</option><option value=\"keep\" disabled>Keep existing access</option></select>\n<input id="
+  "\"room\" name=\"room\" type=\"password\" placeholder=\"Room password (8-64 ASCII)\" aria-label=\"Room password\" minlength=\"8\" maxlength=\"64\" autocomp"
+  "lete=\"new-password\" required>\n<button id=\"connect\" class=\"primary\" type=\"submit\" disabled><i id=\"spin\" class=\"spinner\" hidden></i><span id=\""
+  "connectLabel\">Connect</span></button>\n</form>\n<button id=\"remember\" class=\"small\" type=\"button\" hidden>Save Wi-Fi for later</button></div>\n<"
+  "button id=\"resume\" class=\"small\" type=\"button\" hidden>Use saved networks</button>\n<button id=\"edit\" class=\"small\" type=\"button\" hidden>Chang"
+  "e network</button>\n<p id=\"error\" class=\"hint\" role=\"alert\" hidden></p>\n<p id=\"note\" class=\"hint status-note\" aria-live=\"polite\">Connecting t"
+  "o setup...</p>\n<button id=\"finish\" class=\"primary\" type=\"button\" hidden><svg viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"m3 8 3.5 3.5 6."
+  "5-7\"/></svg>Finish</button>\n<section id=\"assist\" hidden><hr class=\"sep\"><h2>Network sign-in</h2><button id=\"nat\" class=\"small\" type=\"button\""
+  ">Enable phone routing</button><div id=\"login\" class=\"stack\" hidden><p class=\"hint\">Rejoin this Wi-Fi, open login and accept the network term"
+  "s. Use Safari/Chrome; temporarily disable cellular or VPN if needed.</p><a class=\"action small\" href=\"http://neverssl.com/\" target=\"_blank\" "
+  "rel=\"noopener noreferrer\">Open network login</a><button id=\"stop\" class=\"small\" type=\"button\">Stop routing</button></div><button id=\"verify\""
+  " class=\"small\" type=\"button\">Retry relay</button><p class=\"hint\">Routing lasts 10 min. Use only with network permission.</p></section>\n<deta"
+  "ils id=\"diagnostics\"><summary>Connection details <svg viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"m4 6 4 4 4-4\"/></svg></summary><dl id="
+  "\"status\"></dl></details>\n<p class=\"hint\" id=\"foot\">Open setup Wi-Fi. Configure only in a trusted location.</p>\n</main>\n<script>\nconst $=id=>"
+  "document.getElementById(id), cfg=$('cfg');\nlet csrf='',initial=false,busy=false,polling=false,online=false,finished=false,editing=false,last"
+  "=null;\nfunction mode(){const locked=$('mode').value==='locked';$('room').hidden=!locked;$('room').required=locked;$('room').disabled=!locked"
+  "}\nfunction syncReuse(){const same=!!(last&&(last.profiles||[]).includes($('ssid').value));$('reuseRow').hidden=!same;$('reuse').disabled=!sa"
+  "me;if(!same)$('reuse').checked=false;const reuse=same&&$('reuse').checked;$('wifi').disabled=reuse;$('show').disabled=reuse;$('wifi').placeh"
+  "older=reuse?'Saved Wi-Fi password':'Wi-Fi password (if needed)'}\nfunction sync(){const j=last;syncReuse();const saved=j&&j.profiles||[];$('s"
+  "avedRow').hidden=!saved.length;$('forget').disabled=busy||!j||!j.canManage||saved.length<2||!$('saved').value;$('remember').hidden=!(j&&j.ca"
+  "nManage);$('remember').disabled=busy||!csrf||!$('ssid').value;$('resume').hidden=finished||!(j&&j.configured&&!j.finish);$('resume').disable"
+  "d=busy||!csrf;const ready=!!(j&&j.finish);$('connect').disabled=busy||!csrf;$('spin').hidden=!busy;$('connectLabel').textContent=busy?'Worki"
+  "ng...':j&&j.config==='pending successful relay'?'Reconnect':'Connect';$('scan').disabled=busy||!j||!j.canScan;$('nat').disabled=busy||!j||j."
+  "routing;$('stop').disabled=$('verify').disabled=busy;$('finish').disabled=busy||!ready;$('finish').hidden=!ready||finished;$('settings').hid"
+  "den=finished||(ready&&!editing);$('edit').hidden=finished||!ready||editing}\nfunction showState(state,text){$('pill').dataset.state=state;$('"
+  "state').textContent=text}\nfunction display(j){const was=online;last=j;csrf=j.csrf;if($('key').textContent!==j.key)$('key').textContent=j.key"
+  ";if(!initial){$('ssid').value=j.ssid||'';$('mode').value=j.configured?'keep':'locked';$('reuse').checked=!!((j.profiles||[]).includes(j.ssid"
+  "));initial=true;mode()}cfg.elements.mode.options[2].disabled=!j.configured;\nonline=!!j.finish;if(online&&!was)editing=false;\nconst pending=j"
+  ".config==='pending successful relay', failed=j.config==='save failed'||/failed|error|rejected|timed out|HTTP [45]/i.test(j.relayDetail||'');"
+  "\nshowState(online?'online':failed?'error':j.ip||pending?'connecting':'offline',online?'Online':failed?'Retrying':j.bootSetup?'Setup':j.ip||p"
+  "ending||j.wifi==='scanning saved networks'||j.wifi==='associating'?'Connecting':'Offline');\nconst note=online?'Node is online. Finish to clo"
+  "se setup.':failed?(j.relayDetail||j.note):j.note||'';$('note').textContent=note;\n$('assist').hidden=!j.assist;$('nat').hidden=!!j.routing;$("
+  "'login').hidden=!j.routing;\nconst rows=[['Wi-Fi',j.wifi],['Network',j.activeSSID||j.ssid||'-'],['Saved networks',(j.profiles||[]).length+'/'"
+  "+(j.maxProfiles||8)],['IP',j.ip||'-'],['Internet',j.probe],['Clock',j.clock],['Relay',j.relay],['Detail',j.relayDetail||'-'],['Config',j.con"
+  "fig],['Routing',j.nat]];\nconst dl=$('status');dl.replaceChildren();for(const [k,v] of rows){const dt=document.createElement('dt'),dd=documen"
+  "t.createElement('dd');dt.textContent=k;dd.textContent=v||'-';dl.append(dt,dd)}\nconst saved=$('saved'), names=j.profiles||[], signatureSaved="
+  "JSON.stringify(names);if(signatureSaved!==saved.dataset.rows){const previous=saved.value;saved.dataset.rows=signatureSaved;saved.replaceChil"
+  "dren(new Option('Saved networks ('+names.length+'/'+(j.maxProfiles||8)+')',''));for(const name of names)saved.add(new Option(name,name));if("
+  "names.includes(previous))saved.value=previous}\nconst ns=$('networks'), list=j.networks||[], signature=JSON.stringify(list);if(signature!==ns"
+  ".dataset.rows){ns.dataset.rows=signature;ns.replaceChildren(new Option('Choose network',''));for(const n of list)ns.add(new Option(n.ssid+' "
+  "('+n.rssi+' dBm'+(n.open?', open':'')+')',n.ssid));ns.hidden=!list.length}\n$('foot').textContent=online?'Setup closes after 5 min. Rejoin yo"
+  "ur usual Wi-Fi to open TTY.':j.bootSetup?'Leave setup Wi-Fi to select a saved network automatically.':'Open setup Wi-Fi. Configure only in a"
+  " trusted location.';sync()}\nasync function refresh(force=false){if(polling||finished||busy&&!force)return;polling=true;try{const r=await fet"
+  "ch('/info',{cache:'no-store'});if(!r.ok)throw Error(r.status);display(await r.json())}catch(e){if(!finished){showState(online?'online':'erro"
+  "r',online?'Online':'Link lost');$('note').textContent=online?'Setup link closed. Rejoin your usual Wi-Fi and open TTY.':'Setup link interrup"
+  "ted. Rejoin TTY Wi-Fi, then reload.'}}finally{polling=false}}\nasync function act(path,body=new URLSearchParams()){if(busy||!csrf||finished)r"
+  "eturn;busy=true;$('error').hidden=true;sync();try{body.set('csrf',csrf);const r=await fetch(path,{method:'POST',body,cache:'no-store'});if(!"
+  "r.ok)throw Error(await r.text()||r.status);if(path==='/resume'){finished=true;$('note').textContent='Selecting a saved Wi-Fi. Rejoin your us"
+  "ual network to open TTY.';$('assist').hidden=true;showState('connecting','Connecting')}else if(path==='/finish'){finished=true;$('note').tex"
+  "tContent='Setup complete. Rejoin your usual Wi-Fi and open TTY.';$('assist').hidden=true;showState('online','Online')}else await refresh(tru"
+  "e)}catch(e){$('error').textContent=String(e.message||e);$('error').hidden=false}finally{busy=false;sync()}}\n$('mode').onchange=mode;$('scan'"
+  ").onclick=()=>act('/scan');$('networks').onchange=e=>{if(e.target.value){$('ssid').value=e.target.value;$('wifi').value='';$('reuse').checke"
+  "d=!!(last&&(last.profiles||[]).includes(e.target.value));}sync()};$('ssid').oninput=()=>{syncReuse();sync()};$('saved').onchange=()=>{const "
+  "name=$('saved').value;if(name){$('ssid').value=name;$('wifi').value='';$('reuse').checked=true;}sync()};$('forget').onclick=()=>{const name="
+  "$('saved').value;if(name&&confirm('Forget '+name+'?'))act('/forget',new URLSearchParams({ssid:name}))};$('remember').onclick=()=>{if(!$('ssi"
+  "d').reportValidity()||!$('wifi').reportValidity())return;act('/remember',new URLSearchParams(new FormData(cfg)))};$('reuse').onchange=syncRe"
+  "use;$('resume').onclick=()=>act('/resume');\ncfg.onsubmit=e=>{e.preventDefault();const body=new URLSearchParams(new FormData(cfg));if($('wifi"
+  "')===document.activeElement||$('room')===document.activeElement||$('ssid')===document.activeElement)document.activeElement.blur();act('/save"
+  "',body)};\n$('show').onclick=()=>{const show=$('wifi').type==='password';$('wifi').type=show?'text':'password';$('show').setAttribute('aria-p"
+  "ressed',String(show));$('show').setAttribute('aria-label',(show?'Hide':'Show')+' Wi-Fi password')};\n$('edit').onclick=()=>{editing=true;sync"
+  "()};$('nat').onclick=()=>act('/nat');$('stop').onclick=()=>act('/stop');$('verify').onclick=()=>act('/verify');$('finish').onclick=()=>act('"
+  "/finish');\n$('copy').onclick=async()=>{if(!last)return;const key=$('key');let ok=false;try{if(navigator.clipboard){await navigator.clipboard"
+  ".writeText(key.textContent);ok=true}}catch(e){}if(!ok){const range=document.createRange();range.selectNodeContents(key);const sel=getSelecti"
+  "on();sel.removeAllRanges();sel.addRange(range);try{ok=document.execCommand('copy')}catch(e){}if(ok)sel.removeAllRanges()}$('keyHint').textCo"
+  "ntent=ok?'Copied. Keep this key private.':'Key selected. Use Copy.';setTimeout(()=>{$('keyHint').textContent='Keep this key private.'},2500)"
+  "};\nfor(const name of ['gesturestart','gesturechange','gestureend'])document.addEventListener(name,e=>e.preventDefault(),{passive:false});doc"
+  "ument.addEventListener('touchmove',e=>{if(e.touches.length>1)e.preventDefault()},{passive:false});document.addEventListener('wheel',e=>{if(e"
+  ".ctrlKey)e.preventDefault()},{passive:false});\nmode();refresh();setInterval(refresh,2000);\n</script></body></html>\n";
+static bool readWifi(String &ssid,String &password){
+  ssid=http.arg("ssid");password=http.arg("wifi");
+  int i=profileIndex(ssid.c_str());
+  if(http.arg("reuse")=="1"){
+    if(i<0){http.send(400,"text/plain","No saved password for this SSID.");return false;}
+    password=String(profiles.entries[i].wifi);
+  }
+  bool valid=password.length()==0||(password.length()>=8&&password.length()<=63);
+  if(password.length()==64){valid=true;for(unsigned j=0;j<64;j++){char c=password[j];if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F')))valid=false;}}
+  if(!ssid.length()||ssid.length()>32||!valid){http.send(400,"text/plain","Invalid Wi-Fi configuration.");return false;}
+  if(i<0&&profiles.count>=MAX_PROFILES){http.send(409,"text/plain","Profile list full. Forget a network first.");return false;}
+  return true;
+}
 static void setupHttp(){
   http.on("/",TinyHttp::GET,[](){if(!isSetupClient()){if(isAPClient()&&!natOn){noCache();http.sendHeader("Location",setupURL(),true);http.send(302);}else http.send(404);return;}noCache();http.send_P(200,"text/html; charset=utf-8",PAGE);});
   http.on("/info",TinyHttp::GET,[](){
-    if(!isSetupClient()){http.send(404);return;}noCache();JsonDocument d;d["key"]=keyHex;d["csrf"]=csrf;d["ssid"]=candidate?pending.ssid:cfg.ssid;d["configured"]=configured();
-    d["wifi"]=hasIP()?"associated / DHCP OK":joining?"associating":"not connected";d["ip"]=hasIP()?WiFi.localIP().toString():String("");
+    if(!isSetupClient()){http.send(404);return;}noCache();JsonDocument d;d["key"]=keyHex;d["csrf"]=csrf;d["ssid"]=candidate?pending.ssid:cfg.ssid;d["configured"]=configured();d["bootSetup"]=bootWindow;d["savedSSID"]=configured()?String(cfg.ssid):String("");
+    d["activeSSID"]=hasIP()?WiFi.SSID():String("");d["canManage"]=canManageProfiles();d["maxProfiles"]=MAX_PROFILES;
+    JsonArray saved=d["profiles"].to<JsonArray>();for(unsigned i=0;i<profiles.count;i++)saved.add(profiles.entries[i].ssid);
+    d["wifi"]=hasIP()?"associated / DHCP OK":autoScanning?"scanning saved networks":joining?"associating":"not connected";d["ip"]=hasIP()?WiFi.localIP().toString():String("");
     d["probe"]=relayReady?"relay reachable":probeCode==204?"HTTP 204 (not definitive)":probeCode>=200?"portal or HTTP interception possible":probeCode<0?"unreachable / DNS or firewall":"not checked";
     time_t utc=time(nullptr);struct tm clockTm{};char stamp[24]{};
     if(utc>=1700000000&&gmtime_r(&utc,&clockTm)&&strftime(stamp,sizeof stamp,"%Y-%m-%d %H:%M:%S UTC",&clockTm))
       d["clock"]=stamp;
     else d["clock"]="waiting for NTP";d["relay"]=relayReady?"REGISTERED / ONLINE":tunnel?"connecting":"waiting";
     d["relayDetail"]=relayDetail;d["config"]=saveFailed?"save failed":candidate?"pending successful relay":configured()?"stored":"not configured";
-    d["canScan"]=!joining&&!hasIP()&&!scanning;JsonDocument scans;if(!deserializeJson(scans,scanResults))d["networks"]=scans.as<JsonArrayConst>();
+    d["canScan"]=!joining&&!hasIP()&&!scanning&&!autoScanning;JsonDocument scans;if(!deserializeJson(scans,scanResults))d["networks"]=scans.as<JsonArrayConst>();
     unsigned live=0;for(auto *p:peers)if(p&&p->stage==4)++live;d["peers"]=live;d["heap"]=ESP.getFreeHeap();
     d["nat"]=natOn?"enabled temporarily":"disabled";d["routing"]=natOn;d["assist"]=hasIP()&&!relayReady&&!saveFailed;d["finish"]=relayReady&&!candidate&&!saveFailed;d["note"]=note;
     String s;serializeJson(d,s);http.send(200,"application/json",s);
   });
   http.on("/save",TinyHttp::POST,[](){
     if(!authorized())return;if(scanning){http.send(409,"text/plain","Wait for Wi-Fi scan to finish, then retry.");return;}
-    String s=http.arg("ssid"),w=http.arg("wifi"),m=http.arg("mode"),p=http.arg("room");
-    bool validWifi=w.length()==0||(w.length()>=8&&w.length()<=63);
-    // 64-character WPA2 PSKs must be hexadecimal. Avoid regex dependencies.
-    if(w.length()==64){validWifi=true;for(unsigned i=0;i<64;i++){char c=w[i];if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F')))validWifi=false;}}
-    if(!s.length()||s.length()>32||!validWifi||(m!="open"&&m!="locked"&&m!="keep")||(m=="keep"&&!configured())||(m=="locked"&&(p.length()<8||p.length()>64||!printable(p)))){http.send(400,"text/plain","Invalid Wi-Fi or room configuration.");return;}
+    String s,w,m=http.arg("mode"),p=http.arg("room");
+    if(!readWifi(s,w))return;
+    if((m!="open"&&m!="locked"&&m!="keep")||(m=="keep"&&!configured())||(m=="locked"&&(p.length()<8||p.length()>64||!printable(p)))){http.send(400,"text/plain","Invalid room configuration.");return;}
     Config c{};c.magic=CFG_MAGIC;memcpy(c.ssid,s.c_str(),s.length());memcpy(c.wifi,w.c_str(),w.length());c.locked=m=="keep"?cfg.locked:m=="locked";
     if(m=="keep"){memcpy(c.salt,cfg.salt,sizeof c.salt);memcpy(c.verifier,cfg.verifier,sizeof c.verifier);}
     else if(c.locked){rng(nullptr,c.salt,sizeof c.salt);if(!passwordKey(p.c_str(),c.salt,c.verifier)){wipe(&c,sizeof c);http.send(500,"text/plain","Password derivation failed");return;}}
     allowPeers=false;pending=c;wipe(&c,sizeof c);candidate=true;wantJoin=true;accepted();
   });
-  http.on("/scan",TinyHttp::POST,[](){if(!authorized())return;if(joining||hasIP()||scanning){http.send(409,"text/plain","Scan unavailable while joining or online");return;}wantScan=true;accepted();});
+  http.on("/remember",TinyHttp::POST,[](){
+    if(!authorized())return;if(!canManageProfiles()){http.send(409,"text/plain","Pause automatic connections in boot setup to edit saved networks.");return;}
+    String s,w;if(!readWifi(s,w))return;
+    Config c=cfg;memset(c.ssid,0,sizeof c.ssid);memset(c.wifi,0,sizeof c.wifi);
+    memcpy(c.ssid,s.c_str(),s.length());memcpy(c.wifi,w.c_str(),w.length());
+    bool ok=commitProfile(c);wipe(&c,sizeof c);if(!ok){http.send(500,"text/plain","Profile write failed.");return;}
+    // Current selection remains valid, but its stored password may have changed.
+    selectProfile((unsigned)profileIndex(cfg.ssid));
+    note="Wi-Fi saved for later (not tested).";accepted();
+  });
+  http.on("/forget",TinyHttp::POST,[](){
+    if(!authorized())return;if(!canManageProfiles()||profiles.count<=1){http.send(409,"text/plain","Keep at least one saved network and stop connection attempts first.");return;}
+    int i=profileIndex(http.arg("ssid").c_str());if(i<0){http.send(404);return;}
+    ProfileStore next=profiles;for(unsigned j=i;j+1<next.count;j++)next.entries[j]=next.entries[j+1];
+    wipe(&next.entries[--next.count],sizeof(WifiProfile));
+    bool ok=persistProfiles(next);wipe(&next,sizeof next);if(!ok){http.send(500,"text/plain","Profile write failed.");return;}
+    int active=profileIndex(cfg.ssid);selectProfile(active<0?0:(unsigned)active);
+    autoCount=autoCursor=0;note="Saved Wi-Fi removed.";accepted();
+  });
+  http.on("/scan",TinyHttp::POST,[](){if(!authorized())return;if(joining||hasIP()||scanning||autoScanning){http.send(409,"text/plain","Scan unavailable while joining or online");return;}wantScan=true;accepted();});
   http.on("/nat",TinyHttp::POST,[](){if(!authorized())return;wantNat=true;accepted();});
   http.on("/stop",TinyHttp::POST,[](){if(!authorized())return;wantStopNat=true;accepted();});
   http.on("/verify",TinyHttp::POST,[](){if(!authorized())return;wantVerify=true;accepted();});
+  http.on("/resume",TinyHttp::POST,[](){if(!authorized())return;if(!configured()||wantJoin){http.send(409,"text/plain","Saved configuration unavailable");return;}wantResume=true;accepted();});
   http.on("/finish",TinyHttp::POST,[](){if(!authorized())return;if(!relayReady||candidate||saveFailed){http.send(409,"text/plain","Relay or configuration not ready");return;}wantFinish=true;accepted();});
   http.onNotFound([](){if(!isAPClient()||natOn){http.send(404);return;}noCache();http.sendHeader("Location",setupURL(),true);http.send(302,"text/plain","");});
 }
 void setup(){
   Serial.begin(115200);WiFi.persistent(false);WiFi.mode(WIFI_STA);
-  Serial.println("TTY Node v11: p=reopen setup, s=status, k=private TTY key.");
+  Serial.println("TTY Node v15: p=reopen setup, s=status, k=private TTY key.");
   if(!prefs.begin("tty-node",false)){Serial.println("NVS unavailable");return;}
+  restoreRoute();
   size_t stored=prefs.getBytesLength("seed");bool fresh=stored==0;
   if(stored==32){if(prefs.getBytes("seed",seed,32)!=32){Serial.println("Identity read failed");return;}}
   else if(stored==0){rng(nullptr,seed,32);if(prefs.putBytes("seed",seed,32)!=32){Serial.println("Identity write failed");return;}}
@@ -861,9 +1629,14 @@ void setup(){
   // A reboot invalidates all old transport sessions. Never reload crypto state.
   if(fsOK){LittleFS.remove("/peers.tmp");LittleFS.remove("/peers.json");File f=LittleFS.open("/peers.json","w");if(f){f.print("[]");f.close();}rosterDirty=true;}
 
-  if(prefs.getBytesLength("config")==sizeof cfg)prefs.getBytes("config",&cfg,sizeof cfg);
-  cfg.ssid[32]=0;cfg.wifi[64]=0;setupHttp();
-  if(configured())beginJoin();else startPortal(false);
+  loadProfiles();setupHttp();
+  if(configured()){
+    if(startPortal(false)){
+      bootWindow=true;bootStarted=millis();
+      note="Connect to setup Wi-Fi within 20 seconds to edit the saved configuration.";
+      Serial.println("20-second setup window; saved Wi-Fi will then connect automatically.");
+    }else startSavedSearch(); // AP failure must not strand a previously configured node.
+  }else startPortal(false);
 }
 void loop(){
   reapPeers();saveRoster();
@@ -874,12 +1647,14 @@ void loop(){
       // Recover even when software believes an unreachable AP is still running.
       // Keep upstream STA, pending credentials, relay and peer state intact.
       if(portal)closePortal();
-      if(startPortal(true)){lastReadyAt=millis();note="Setup hotspot restarted. Rejoin it and open the printed portal IP.";}
+      if(startPortal(true)){lastReadyAt=millis();if(bootWindow){bootStarted=lastReadyAt;bootHeld=false;bootEmpty=false;}note="Setup hotspot restarted. Rejoin it and open the printed portal IP.";}
       else Serial.println("Setup hotspot restart failed; send p to retry.");
     }else if(cmd=='s'){
       Serial.printf("Wi-Fi status=%d STA IP=%s channel=%d\n",(int)WiFi.status(),WiFi.localIP().toString().c_str(),(int)WiFi.channel());
       Serial.printf("Probe HTTP=%d clock=%s relay=%s config=%s heap=%lu\n",probeCode,time(nullptr)>=1700000000?"valid":"waiting",relayReady?"REGISTERED":tunnel?"connecting":"waiting",candidate?"pending":configured()?"stored":"none",(unsigned long)ESP.getFreeHeap());
       Serial.printf("Relay detail: %s\n",relayDetail.c_str());
+      Serial.printf("Saved Wi-Fi profiles=%u\n",(unsigned)profiles.count);
+      if(bootWindow)Serial.printf("Boot setup=%s\n",bootHeld?"held":"20-second window");
       if(portal){Serial.printf("AP clients=%d captive DNS=%s phone routing=%s\n",(int)WiFi.softAPgetStationNum(),dnsOn?"active":"off",natOn?"on":"off");logSetup();}
       else Serial.println("Setup AP closed; send p to reopen.");
     }else if(cmd=='k'){
@@ -887,30 +1662,55 @@ void loop(){
     }
   }
   if(portal)http.handleClient();
+  serviceBootSetup();
+  if(wantResume&&!wantJoin)resumeSaved();
   if(wantScan){wantScan=false;if(portal&&!joining&&!hasIP()&&!scanning){WiFi.scanDelete();int n=WiFi.scanNetworks(true,true);scanning=n==WIFI_SCAN_RUNNING||n>=0;note=scanning?"Scanning for networks...":"Scan failed; enter SSID manually.";}}
   if(scanning){int n=WiFi.scanComplete();if(n!=WIFI_SCAN_RUNNING){scanning=false;JsonDocument d;JsonArray a=d.to<JsonArray>();for(int i=0;i<n&&i<24;i++){String ssid=WiFi.SSID(i);if(!ssid.length())continue;JsonObject j=a.add<JsonObject>();j["ssid"]=ssid;j["rssi"]=WiFi.RSSI(i);j["open"]=WiFi.encryptionType(i)==WIFI_AUTH_OPEN;}scanResults="";serializeJson(d,scanResults);WiFi.scanDelete();note=n<0?"Scan failed; enter SSID manually.":"Scan complete. Select a network or enter SSID manually.";}}
-  if(wantJoin){wantJoin=false;wantNat=wantStopNat=wantFinish=false;beginJoin();}
+  if(wantJoin){
+    wantJoin=false;wantResume=false;wantNat=wantStopNat=wantFinish=false;
+    autoManaged=autoWaiting=false;autoCount=autoCursor=0;candidateEmpty=false;beginJoin();
+  }
+  serviceSavedSearch();
+  if(candidate&&operatorHold())candidateEmpty=false;
   if(wantStopNat){wantStopNat=false;localOnly();note="Phone routing stopped. Rejoin setup Wi-Fi to restore local DNS.";}
   if(wantNat){wantNat=false;if(natOn)natAt=millis();else enablePhoneNAT();}
   if(natOn&&millis()-natAt>=NAT_TIMEOUT){localOnly();note="Phone routing expired. Enable again if authorized and needed.";}
   if(!hasIP()){
-    if(hadIP){hadIP=false;joinAt=millis();stopTunnel();if(portal)localOnly();note="Upstream Wi-Fi lost; retrying.";}
-    if(joining&&millis()-joinAt>=JOIN_TIMEOUT){joining=false;WiFi.setAutoReconnect(false);WiFi.disconnect(false,false);if(!portal)startPortal(false);note="Could not join Wi-Fi. Check credentials and retry.";}
+    if(hadIP){
+      hadIP=false;joinAt=millis();stopTunnel();if(portal)localOnly();
+      if(autoManaged&&!candidate){startSavedSearch();delay(2);return;}
+      note="Upstream Wi-Fi lost; retrying.";
+    }
+    if(joining&&(uint32_t)(millis()-joinAt)>=(autoManaged?AUTO_JOIN_TIMEOUT:JOIN_TIMEOUT)){
+      if(autoManaged&&!candidate){tryNextSaved();delay(2);return;}
+      joining=false;WiFi.setAutoReconnect(false);WiFi.disconnect(false,false);if(!portal)startPortal(false);note="Could not join Wi-Fi. Check credentials and retry.";
+    }
+    if(candidate&&!joining&&configured()&&candidateDeparted()){resumeSaved();delay(2);return;}
     wantVerify=false;wantFinish=false;delay(5);return;
   }
   if(!hadIP){hadIP=true;joining=true;esp_netif_t *sta=esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");if(sta)esp_netif_set_default_netif(sta);lastIPAt=millis();seenReady=false;lastReadyAt=lastIPAt;probeCode=0;lastProbe=0;lastNtp=0;note="DHCP successful; checking internet and TTY relay.";Serial.printf("Upstream DHCP IP=%s channel=%d\n",WiFi.localIP().toString().c_str(),(int)WiFi.channel());if(portal){fixSubnet();startDNS();logSetup();}}
   if(!relayReady){
     if(lastNtp==0||millis()-lastNtp>=30000){configTime(0,0,"time.cloudflare.com","pool.ntp.org");lastNtp=millis();}
-    if(!saveFailed&&time(nullptr)>=1700000000){if(!tunnel)startTunnel();ws.poll();if(relayUpgradeAt&&!relayReady&&millis()-relayUpgradeAt>=15000){relayDiagnostic("Registration ACK timed out; retrying");relayUpgradeAt=0;ws.disconnect();}}
+    if(!saveFailed&&time(nullptr)>=1700000000)serviceTransport();
     if(!relayReady&&portal&&(wantVerify||!lastProbe||millis()-lastProbe>=PROBE_PERIOD))probeInternet();
     wantVerify=false;
     // Both initial failures and later portal expiration restore the setup AP.
-    if(!portal&&millis()-lastReadyAt>=RELAY_TIMEOUT){if(startPortal(true))note="Relay unavailable. Check upstream network authorization, DNS, time or firewall. Phone routing is optional.";}
-  }else ws.poll();
+    if(!relayReady&&(uint32_t)(millis()-lastReadyAt)>=RELAY_TIMEOUT){
+      // A relay outage is not a Wi-Fi failure. Keep DHCP and continue route rotation.
+      if(!portal&&(candidate||!configured()||routeCacheId.length()!=64))startPortal(true);
+      if(candidate&&!operatorHold()&&configured()&&candidateDeparted()){resumeSaved();delay(2);return;}
+      note="Relay unavailable. Check upstream authorization, DNS, time or firewall. Phone routing is optional.";
+    }
+  }else serviceTransport();
   if(relayReady){
-    if(!seenReady){seenReady=true;lastReadyAt=millis();note="TTY ONLINE. Select Finish when ready; setup closes in 5 minutes.";if(natOn)localOnly();}
+    if(!seenReady){rememberRoute();seenReady=true;lastReadyAt=millis();note="TTY ONLINE. Select Finish when ready; setup closes in 5 minutes.";if(natOn)localOnly();}
     if(candidate){
-      if(prefs.putBytes("config",&pending,sizeof pending)==sizeof pending){cfg=pending;wipe(&pending,sizeof pending);candidate=false;saveFailed=false;lastReadyAt=millis();note="TTY ONLINE. Copy the key and select Finish. Setup closes in 5 minutes.";Serial.println("Configuration saved; setup stays available for 5 minutes or until Finish.");}
+      if(commitProfile(pending)){
+        cfg=pending;wipe(&pending,sizeof pending);candidate=false;saveFailed=false;autoManaged=true;
+        autoCount=autoCursor=0;WiFi.setAutoReconnect(false);
+        lastReadyAt=millis();note="TTY ONLINE. Wi-Fi profile saved. Finish or setup closes in 5 minutes.";
+        Serial.printf("Configuration saved; %u Wi-Fi profiles.\n",(unsigned)profiles.count);
+      }
       else {saveFailed=true;note="Relay reachable but configuration could not be saved. Retry provisioning; hotspot stays open.";stopTunnel();}
     }
     if(relayReady&&!candidate&&!saveFailed)allowPeers=true;
@@ -918,6 +1718,6 @@ void loop(){
     if(!portal)lastReadyAt=millis();
   }else if(seenReady){seenReady=false;lastReadyAt=millis();}
   wantFinish=false;
-  for(auto *p:peers)if(p&&p->id[0]&&p->stage<4&&millis()-p->last>90000)drop(*p);
+  for(auto *p:peers)if(p&&p->id[0]&&millis()-p->last>(p->stage<4?90000u:180000u))drop(*p);
   delay(2);
 }
