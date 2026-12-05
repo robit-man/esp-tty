@@ -7,7 +7,6 @@
 <meta name="theme-color" content="#000000">
 <meta name="referrer" content="no-referrer">
 <!-- Optional deployment configuration: absolute HTTPS relay API base, including any proxy prefix. -->
-<meta name="tty-relay-base" content="https://tty.pointblankllc.com">
 <title>TTY NODE | 0 Sessions</title>
 <style>
 :root{color-scheme:dark;--black:#000;--text:#f0f0f0;--muted:#9c9c9c;--edge:rgb(255 255 255 / .16);--edge-strong:rgb(255 255 255 / .32);--surface:rgb(255 255 255 / .045);--hover:rgb(255 255 255 / .11);--selected:rgb(255 255 255 / .17);--error:#ffabab;--connected:#8cdda1;--pending:#e4bc74;--radius:10px;--inset:12px;--gap:8px;--control-height:46px;--fade:100ms;--viewport-top:0px;--viewport-left:0px;--viewport-width:100vw;--viewport-height:100vh;font:400 1rem/1.4 system-ui,sans-serif;background:var(--black);color:var(--text);scrollbar-width:thin;scrollbar-color:#505050 #000}
@@ -84,7 +83,6 @@ dialog::backdrop{background:transparent}
 #reveal-key{white-space:nowrap}
 .dialog-footer{display:flex;justify-content:center}
 #cancel-connect{width:42px;height:42px}
-.relay-setting{display:grid;gap:4px;min-width:0}.relay-setting label{font-size:.75rem;color:var(--muted);margin:0 3px}
 .hint{color:var(--muted);font-size:.8125rem;margin:0 3px;overflow-wrap:anywhere}
 #connect-label{display:inline-flex;align-items:center;justify-content:center;gap:8px}
 .spinner{width:13px;height:13px;border:1.5px solid var(--edge-strong);border-top-color:var(--text);border-radius:50%;animation:spin 650ms linear infinite}
@@ -182,14 +180,13 @@ dialog::backdrop{background:transparent}
   <form id="connect" class="modal-panel" autocomplete="off" tabindex="-1" autofocus>
     <h1 id="connect-title" class="visually-hidden">Connect to node</h1>
     <div class="connect-address">
-      <input id="key" class="field" placeholder="64-character relay key" aria-label="64-character Relay key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required pattern="[0-9a-fA-F]{64}" maxlength="64">
+      <input id="key" class="field" placeholder="64-character node key" aria-label="64-character node key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required pattern="[0-9a-fA-F]{64}" maxlength="64">
       <button id="reveal-key" class="modal-button" type="button" aria-controls="key" aria-pressed="false">Show</button>
     </div>
-    <input id="name" class="field" placeholder="Nickname" aria-label="Nickname" maxlength="24" autocomplete="off" autocapitalize="off" spellcheck="false" required>
-    <div class="relay-setting"><label for="relay-base">Relay API endpoint</label><input id="relay-base" class="field" type="url" inputmode="url" autocomplete="off" spellcheck="false" required><p class="hint">Use the default or a trusted HTTPS relay, including its path prefix.</p></div>
+    <input id="name" class="field" placeholder="Nickname (optional)" aria-label="Nickname (optional)" maxlength="24" autocomplete="off" autocapitalize="off" spellcheck="false">
     <p id="connect-error" role="alert" hidden></p>
     <button id="connect-submit" class="modal-button primary" type="submit" disabled><span id="connect-label"><span id="spinner" class="spinner" aria-hidden="true" hidden></span><span id="connect-text">Connect</span></span></button>
-    <p class="hint" id="connect-hint">Room passwords are entered in the terminal.</p>
+    <p class="hint" id="connect-hint">Only the node key is required. Room passwords are entered in the terminal.</p>
     <div class="dialog-footer"><button id="cancel-connect" class="icon-button" type="button" aria-label="Close connection dialog" title="Close"><svg class="control-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#icon-close"/></svg></button></div>
   </form>
 </dialog>
@@ -198,16 +195,10 @@ dialog::backdrop{background:transparent}
 // Reference chat-only interpreter. Serve this file over HTTPS from a trusted origin.
 // Uses the existing TTY relay and Noise NNpsk0_25519_AESGCM_SHA256.
 const $=id=>document.getElementById(id), E=new TextEncoder(), D=new TextDecoder(), enc=s=>E.encode(s), zeros=new Uint8Array(12);
-const defaultRelay=document.querySelector('meta[name=tty-relay-base]')?.content||'https://tty.pointblankllc.com';
-function relayBase(value){
-  const u=new URL(value.trim());
-  if(u.protocol!=='https:'||u.username||u.password||u.search||u.hash)throw Error('Use an absolute HTTPS relay API base URL without credentials, query or fragment.');
-  u.pathname=u.pathname.replace(/\/+$/,'')+'/';return u;
-}
-function relayEndpoint(base,route,websocket=false){
-  const u=new URL(route,base);if(websocket)u.protocol='wss:';return u.href;
-}
-$('relay-base').value=defaultRelay;
+// Canonical TTY rendezvous, as in robit-man/tty index.html.
+// The HTML's origin and path are unrelated to the TTY protocol.
+const RESOLVE_URL='https://tty.pointblankllc.com/v1/resolve';
+const TERMINAL_URL='wss://tty.pointblankllc.com/v1/terminal/';
 const cat=(...xs)=>{const b=new Uint8Array(xs.reduce((n,x)=>n+x.length,0));let i=0;for(const x of xs){b.set(x,i);i+=x.length}return b};
 const hex=b=>Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');
 const sha=async b=>new Uint8Array(await crypto.subtle.digest('SHA-256',b));
@@ -232,15 +223,15 @@ function sampleTraffic(){
   for(const [id,col] of [['traffic-rx',0],['traffic-tx',1]])$(id).setAttribute('d',samples.map((v,i)=>(i?'L':'M')+(i*10)+' '+(65-64*v[col]/peak).toFixed(2)).join(' '));
   $('traffic-peak').textContent=fmt(Math.max(...samples.flat()))+'/s';
 }
-function validConnect(){try{relayBase($('relay-base').value);return /^[0-9a-f]{64}$/i.test($('key').value.trim())&&!!$('name').value.trim()}catch(_){return false}}
+function validConnect(){return /^[0-9a-f]{64}$/i.test($('key').value.trim())}
 function refreshConnect(){
   const busy=phase==='connecting';
   $('connect-submit').disabled=busy||!validConnect();
   $('connect-submit').setAttribute('aria-busy',String(busy));
   $('spinner').hidden=!busy;$('connect-text').textContent=busy?'Connecting…':'Connect';
-  $('key').disabled=$('name').disabled=$('relay-base').disabled=$('reveal-key').disabled=busy;
+  $('key').disabled=$('name').disabled=$('reveal-key').disabled=busy;
 }
-$('key').addEventListener('input',refreshConnect);$('name').addEventListener('input',refreshConnect);$('relay-base').addEventListener('input',refreshConnect);
+$('key').addEventListener('input',refreshConnect);$('name').addEventListener('input',refreshConnect);
 setInterval(sampleTraffic,1000);
 function state(msg,kind='offline'){
   phase=kind; $('status').textContent=msg;$('status').dataset.state=kind;
@@ -258,7 +249,7 @@ function showSession(name){
 function menu(open){ $('connection-menu').hidden=!open;$('session-status').setAttribute('aria-expanded',String(open));if(open){traffic();sampleTraffic()} }
 function showConnect(){
   menu(false);$('connect-error').hidden=true;
-  $('connect-hint').textContent=active?'A new connection replaces the current session.':'Room passwords are entered in the terminal.';
+  $('connect-hint').textContent=active?'A new connection replaces the current session.':'Only the node key is required. Room passwords are entered in the terminal.';
   if(!dialog.open){dialog.showModal();$('connect').focus({preventScroll:true})}refreshConnect();
 }
 function concealKey(){ $('key').type='password';$('reveal-key').textContent='Show';$('reveal-key').setAttribute('aria-pressed','false') }
@@ -294,7 +285,7 @@ function render(s){for(const c of s){if(escaped){escaped+=c;if(escaped==='\x1b[2
 function reset(msg,kind='offline'){session=null;clearTimeout(timeout);state(msg,kind);$('line').disabled=$('go').disabled=true;$('line').value='';$('line').type='text';$('line').placeholder='Message'}
 function fail(g,e){if(g!==generation)return;const msg=String(e.message||e);++generation;$('key').value='';concealKey();reset(msg,'error');const w=socket;socket=null;w?.close();showConnect();$('connect-error').textContent=msg;$('connect-error').hidden=false}
 function send(type,payload,g=generation){const s=session,w=socket;outgoing=outgoing.then(async()=>{if(g!==generation||!s||w.readyState!==1)return;const data=await crypt('encrypt',s.tx,nonce(s.ti++),new Uint8Array(0),cat(Uint8Array.of(type),payload));if(g===generation&&w.readyState===1){w.send(data);txBytes+=data.length;traffic()}}).catch(e=>fail(g,e));return outgoing}
-$('connect').onsubmit=async ev=>{ev.preventDefault();if(phase==='connecting'||!validConnect())return;const raw=$('key').value.trim(),nickname=$('name').value.trim();const g=++generation;socket?.close();socket=null;reset('Resolving…','connecting');showSession($('name').value.trim());rxBytes=txBytes=lastRx=lastTx=0;samples.fill([0,0]);lastSample=Date.now();traffic();$('connect-error').hidden=true;timeout=setTimeout(()=>fail(g,Error('Connection timed out')),25000);screen='';cursor=0;escaped='';$('term').textContent='';incoming=Promise.resolve();outgoing=Promise.resolve();try{if(!isSecureContext)throw Error('Serve this page over HTTPS.');if(!/^[0-9a-f]{64}$/i.test(raw))throw Error('Invalid Relay key');const base=relayBase($('relay-base').value);const psk=Uint8Array.from(raw.match(/../g),x=>parseInt(x,16));$('key').value='';concealKey();const token=b64(psk);const lookup=hex(await sha(enc('tty-relay-lookup-v1:'+token))), admission=hex(await sha(enc('tty-relay-admission-v1:'+token)));const res=await fetch(relayEndpoint(base,'v1/resolve'),{headers:{'X-TTY-Lookup':lookup},cache:'no-store',credentials:'omit',redirect:'error'});if(!res.ok)throw Error('Relay lookup failed (HTTP '+res.status+'). '+(res.status===404?'The key is not registered on this relay.':res.status===403?'The relay denied this origin or request.':'Check the relay endpoint.'));const room=(await res.text()).trim();if(!/^[a-f0-9]{64}$/.test(room))throw Error('Invalid room response');state('Lookup resolved; opening relay…','connecting');const hello=await initiate(psk);psk.fill(0);if(g!==generation)return;const w=socket=new WebSocket(relayEndpoint(base,'v1/terminal/'+room,true),['tty.relay.v1',admission]);w.binaryType='arraybuffer';w.onopen=()=>{if(g===generation){state('Authenticating…','connecting');w.send(hello.first);txBytes+=hello.first.length;traffic()}};w.onmessage=ev=>{incoming=incoming.then(async()=>{if(g!==generation)return;if(!(ev.data instanceof ArrayBuffer))throw Error('Invalid relay frame');const b=new Uint8Array(ev.data);rxBytes+=b.length;traffic();if(!session){const keys=await hello.finish(b);if(g!==generation)return;session={...keys,ti:0,ri:0};await send(0,enc(JSON.stringify({type:'hello',v:1,user:nickname,cols:80,rows:24,resume:false})),g);return}const p=await crypt('decrypt',session.rx,nonce(session.ri++),new Uint8Array(0),b);if(g!==generation)return;if(p[0]===1){render(D.decode(p.slice(1)));return}if(p[0]!==0)throw Error('Invalid record type');const c=JSON.parse(D.decode(p.slice(1)));if(c.type==='ready'){clearTimeout(timeout);state('Connected','online');$('line').disabled=$('go').disabled=false;dismiss();$('line').focus()}else if(c.type==='error'||c.type==='closed')throw Error(c.message||c.type)}).catch(e=>fail(g,e))};w.onerror=()=>fail(g,Error('Lookup succeeded, but WebSocket failed. Check node relay registration, relay admission, Origin policy, and proxy upgrade support.'));w.onclose=()=>{if(g===generation){if(phase==='connecting')fail(g,Error('Relay closed before the node was ready'));else{++generation;socket=null;reset('Disconnected; enter the same key to reconnect')}}};}catch(e){fail(g,e)}};
+$('connect').onsubmit=async ev=>{ev.preventDefault();if(phase==='connecting'||!validConnect())return;const raw=$('key').value.trim(),nickname=$('name').value.trim()||'guest-'+Math.random().toString(16).slice(2,10).padEnd(8,'0');const g=++generation;socket?.close();socket=null;reset('Resolving…','connecting');showSession(nickname);rxBytes=txBytes=lastRx=lastTx=0;samples.fill([0,0]);lastSample=Date.now();traffic();$('connect-error').hidden=true;timeout=setTimeout(()=>fail(g,Error('Connection timed out')),25000);screen='';cursor=0;escaped='';$('term').textContent='';incoming=Promise.resolve();outgoing=Promise.resolve();try{if(!isSecureContext)throw Error('Serve this page over HTTPS.');if(!/^[0-9a-f]{64}$/i.test(raw))throw Error('Invalid Relay key');const psk=Uint8Array.from(raw.match(/../g),x=>parseInt(x,16));$('key').value='';concealKey();const token=b64(psk);const lookup=hex(await sha(enc('tty-relay-lookup-v1:'+token))), admission=hex(await sha(enc('tty-relay-admission-v1:'+token)));const res=await fetch(RESOLVE_URL,{headers:{'X-TTY-Lookup':lookup},cache:'no-store',credentials:'omit',redirect:'error'});if(!res.ok)throw Error('Relay lookup failed (HTTP '+res.status+'). '+(res.status===404?'The node key is not currently registered. Check that the ESP is online.':res.status===403?'The relay denied this origin or request.':'The TTY lookup service did not accept the request.'));const room=(await res.text()).trim();if(!/^[a-f0-9]{64}$/.test(room))throw Error('Invalid room response');if(g!==generation)return;state('Lookup resolved; opening relay…','connecting');const hello=await initiate(psk);psk.fill(0);if(g!==generation)return;const w=socket=new WebSocket(TERMINAL_URL+room,['tty.relay.v1',admission]);w.binaryType='arraybuffer';w.onopen=()=>{if(g===generation){state('Authenticating…','connecting');w.send(hello.first);txBytes+=hello.first.length;traffic()}};w.onmessage=ev=>{incoming=incoming.then(async()=>{if(g!==generation)return;if(!(ev.data instanceof ArrayBuffer))throw Error('Invalid relay frame');const b=new Uint8Array(ev.data);rxBytes+=b.length;traffic();if(!session){const keys=await hello.finish(b);if(g!==generation)return;session={...keys,ti:0,ri:0};await send(0,enc(JSON.stringify({type:'hello',v:1,user:nickname,cols:80,rows:24,resume:false})),g);return}const p=await crypt('decrypt',session.rx,nonce(session.ri++),new Uint8Array(0),b);if(g!==generation)return;if(p[0]===1){render(D.decode(p.slice(1)));return}if(p[0]!==0)throw Error('Invalid record type');const c=JSON.parse(D.decode(p.slice(1)));if(c.type==='ready'){clearTimeout(timeout);state('Connected','online');$('line').disabled=$('go').disabled=false;dismiss();$('line').focus()}else if(c.type==='error'||c.type==='closed')throw Error(c.message||c.type)}).catch(e=>fail(g,e))};w.onerror=()=>fail(g,Error('Lookup succeeded, but WebSocket failed. Check node relay registration, relay admission, Origin policy, and proxy upgrade support.'));w.onclose=()=>{if(g===generation){if(phase==='connecting')fail(g,Error('Relay closed before the node was ready'));else{++generation;socket=null;reset('Disconnected; enter the same key to reconnect')}}};}catch(e){fail(g,e)}};
 $('send').onsubmit=e=>{e.preventDefault();if(!session||$('line').disabled)return;const v=$('line').value;$('line').value='';if(/[^\x20-\x7e]/.test(v)){render('\r\n[ASCII only]\r\n');return}send(1,enc(v+'\r'));};
 </script>
 </body>
