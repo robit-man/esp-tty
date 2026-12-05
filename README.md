@@ -105,7 +105,15 @@ It uses ESP-IDF/Arduino networking, mbedTLS cryptographic primitives and Arduino
 
 Open your configured TTY frontend in a current browser and enter the node's private 64-character hex key. You can enter a nickname or leave the username field blank to join as `guest`. If the node has room access protection, respond to its terminal password prompt.
 
-The v22 native broker routes use the [TTY decentralized transport build](https://github.com/robit-man/tty/tree/decentralized-transport) with a provider shared by the browser and firmware. The legacy interpreter uses the TTY rendezvous service when the firmware is configured for that route. The firmware implements the chat subset of TTY.
+The v22 native broker routes use [TTY's transport registry](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md) with a provider shared by the browser and firmware. The legacy interpreter uses the TTY rendezvous service when the firmware is configured for that route. The firmware implements the chat subset of TTY.
+
+Use the same operator-approved registry JSON for TTY and the ESP build. Generate a separate sketch directory with:
+
+```sh
+python3 configure.py registry.json /tmp/tty-node
+```
+
+Open the generated `/tmp/tty-node/tty-node.ino`. STOMP, Centrifugo and HTTPS polling are enabled when their routes are configured. SSE uses HTTPS polling on the ESP side. WebRTC signaling and Pkarr discovery use a gateway. The ESP firmware's built-in test providers are replaced by the configured routes. Keep `legacyRelay` enabled if you want the existing Pointblank relay as a fallback.
 
 ## Installation and onboarding
 
