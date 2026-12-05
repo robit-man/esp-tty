@@ -91,13 +91,13 @@ The current sketch is **firmware v22**, stored as [`node.ino`](node.ino). It ret
 For Arduino, place the sketch in a folder with the same basename:
 
 ```text
-nodde/
+node/
 └── node.ino
 ```
 
 ### ESP32 firmware (.ino)
 
-A single Arduino sketch contains the embedded setup HTML/CSS/JS, bounded HTTP parser, captive DNS responder, Wi-Fi provisioning, temporary phone routing, TLS WebSocket client, identity derivation, Noise cryptography, terminal processing and filesystem routines. No separate frontend files need to be uploaded to the ESP's filesystem.
+A single Arduino sketch contains the compressed setup HTML/CSS/JS, bounded HTTP parser, captive DNS responder, Wi-Fi provisioning, temporary phone routing, TLS WebSocket client, identity derivation, Noise cryptography, terminal processing and filesystem routines. Edit `portal.html` and run `python3 embed_portal.py` when changing the setup page. The node expands it only while serving setup. Upload only the sketch.
 
 It uses ESP-IDF/Arduino networking, mbedTLS cryptographic primitives and ArduinoJson. Peer objects are allocated on demand rather than preallocated for every possible connection.
 
@@ -128,8 +128,8 @@ Open the generated `/tmp/tty-node/tty-node.ino`. STOMP, Centrifugo and HTTPS pol
 | WiFi, AsyncUDP, Preferences, LittleFS, mbedTLS, ESP-IDF APIs | Bundled with the ESP32 core; do not install desktop equivalents |
 
 1. Put the sketch in a directory with the same basename as its `.ino` file.
-2. Select **XIAO_ESP32C6** (or the matching ESP32-C6 board), the correct serial port, and a partition scheme with sufficient application space and a data filesystem partition.
-3. Compile and upload. If the application exceeds the default app partition, select a larger application partition compatible with the board's flash and sufficient LittleFS space. Some Arduino partition tables label the filesystem partition `spiffs` even when used with LittleFS.
+2. Select **XIAO_ESP32C6** (or the matching ESP32-C6 board) and the correct serial port. The stock sketch fits the XIAO's default dual-app partition table with Arduino-ESP32 3.3.12.
+3. Compile and upload. Check the reported app size when adding optional transport families. If a custom build needs a larger app partition, back up NVS and LittleFS before changing the layout. Some Arduino partition tables label the filesystem partition `spiffs` even when used with LittleFS.
 4. Open the serial monitor at **115200 baud** for diagnostics.
 5. Open the TTY frontend configured for a provider the node uses after the node is registered.
 
@@ -586,6 +586,8 @@ Serial commands at 115200 baud:
 - `k` — print the private connection key; avoid exposing the output publicly.
 
 **Validation status.** The default `node.ino` compiled for XIAO_ESP32C6 with Arduino-ESP32 3.3.8, WebSockets 2.7.2, and ArduinoJson 7.4.3. A physical v22 build joined its saved Wi-Fi and preserved its key. Chromium completed a Noise handshake and ran `/who` over both NATS and STOMP with Pointblank DNS blocked. The v22 test build still failed to connect to the production Relay with Arduino-ESP32 3.3.12. The board's original app and partition table were restored and its existing key worked on the production site. Wi-Fi roaming, peer capacity, and physical tests for the remaining providers are pending.
+
+With Arduino-ESP32 3.3.12, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,299,116 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The board served the complete setup page from the compressed build and reported its existing relay key and saved Wi-Fi profiles. The compressed page lives in program flash and expands only on a setup request. TLS uses the full SDK CA bundle from flash.
 
 ## Related projects and future directions
 
