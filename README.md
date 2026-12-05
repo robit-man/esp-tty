@@ -113,7 +113,18 @@ Use the same operator-approved registry JSON for TTY and the ESP build. Generate
 python3 configure.py registry.json /tmp/tty-node
 ```
 
-Open the generated `/tmp/tty-node/tty-node.ino`. STOMP, Centrifugo and HTTPS polling are enabled when their routes are configured. SSE uses HTTPS polling on the ESP side. WebRTC signaling and Pkarr discovery use a gateway. The ESP firmware's built-in test providers are replaced by the configured routes. Keep `legacyRelay` enabled if you want the existing Pointblank relay as a fallback.
+Open the generated `/tmp/tty-node/tty-node.ino`. STOMP, Centrifugo and HTTPS polling are enabled when their routes are configured. SSE uses HTTPS polling on the ESP side. WebRTC signaling and Pkarr discovery use a gateway. The generated ESP firmware uses only the registry's `routes` list. List each approved fallback there, including any optional WebSocket relay as a `relay` route. The shared registry's `legacyRelay` flag controls other clients and does not add a provider to the firmware.
+
+### Smaller TLS trust store
+
+The stock sketch uses Arduino's full ESP-IDF CA bundle. For a deployment with a fixed set of providers, generate a smaller `x509_crt_bundle` with the [ESP-IDF 5.5.5 bundle tool](https://github.com/espressif/esp-idf/blob/v5.5.5/components/mbedtls/esp_crt_bundle/gen_crt_bundle.py) and the PEM files for every configured provider's trusted root, including any legacy fallback. Build with the generated sketch as usual.
+
+```sh
+python3 /path/to/gen_crt_bundle.py --input /path/to/roots.pem
+python3 configure.py providers.json /tmp/tty-node --ca-bundle ./x509_crt_bundle
+```
+
+The selected roots replace the SDK bundle in app flash. TLS still verifies the certificate chain, hostname, and validity dates. Include any planned replacement root before a provider rotates its certificate chain. Omit `--ca-bundle` to use the full SDK store again. No filesystem image is needed. The node derives its persistent capability from a 32-byte seed in NVS.
 
 ## Installation and onboarding
 
@@ -566,7 +577,7 @@ Thirty-two slots are a compile-time upper bound, not a benchmark or guaranteed s
 | Symptom | Check |
 |---|---|
 | `WebSocketsClient.h: No such file or directory` | Install WebSockets by Markus Sattler; resolve duplicate/obsolete installations |
-| Sketch exceeds app partition | Select a suitable larger app partition retaining enough LittleFS space |
+| Sketch exceeds app partition | Update to the current sketch and tested dependencies. For a fixed provider set, use a smaller CA bundle. If you change the partition layout, back up NVS and LittleFS first. |
 | Setup Wi-Fi visible but portal does not open | Open local AP IP manually; disable interfering VPN/cellular fallback if needed; check serial |
 | Associated / DHCP OK, HTTP 204, still connecting | Wi-Fi succeeded. Investigate clock, TLS, DNS, WebSocket registration and relay availability |
 | Node keeps selecting a different network | Automatic selection favors an available saved profile; a healthy relay connection is retained; inspect serial for chosen SSID |
@@ -585,11 +596,11 @@ Serial commands at 115200 baud:
 - `p` — reopen the open setup portal.
 - `k` — print the private connection key; avoid exposing the output publicly.
 
-**Validation status.** The default `node.ino` compiled for XIAO_ESP32C6 with Arduino-ESP32 3.3.8, WebSockets 2.7.2, and ArduinoJson 7.4.3. A physical v22 build joined its saved Wi-Fi and preserved its key. Chromium completed a Noise handshake and ran `/who` over both NATS and STOMP with Pointblank DNS blocked. The v22 test build still failed to connect to the production Relay with Arduino-ESP32 3.3.12. The board's original app and partition table were restored and its existing key worked on the production site. Wi-Fi roaming, peer capacity, and physical tests for the remaining providers are pending.
+**Validation status.** A physical v22 build joined its saved Wi-Fi and preserved its key. Chromium completed a Noise handshake and ran `/who` over NATS, STOMP, and an independent HTTPS mailbox with Pointblank DNS blocked. The HTTPS case used a compact CA bundle. The board rejected a trusted chain with a mismatched name and a certificate from an untrusted issuer, then connected to the approved HTTPS provider. Wi-Fi roaming, peer capacity, and physical tests for the remaining carriers are pending.
 
-With Arduino-ESP32 3.3.12, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,299,116 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The board served the complete setup page from the compressed build and reported its existing relay key and saved Wi-Fi profiles. The compressed page lives in program flash and expands only on a setup request. TLS uses the full SDK CA bundle from flash.
+With Arduino-ESP32 3.3.12, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,299,182 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The board served the complete setup page from the compressed build and reported its existing relay key and saved Wi-Fi profiles. The compressed page lives in program flash and expands on a setup request.
 
-A generated registry enabling every native route family used **1,304,536 bytes** on the same partition. HTTPS polling uses the mailbox's length-delimited binary protocol over a verified TLS connection. It bounds header and response sizes and keeps a connection open when the mailbox allows it. A physical ESP32-C6 using a local test CA completed registration, binary polling, a Noise handshake and `/who` against a controlled HTTPS mailbox.
+A generated registry enabling every native route family used **1,304,554 bytes** with the SDK CA bundle and **1,236,098 bytes** with a 528-byte test bundle containing two roots. Both builds use the same stock partition table. HTTPS polling uses the mailbox's length-delimited binary protocol over a verified TLS connection. It bounds header and response sizes and keeps a connection open when the mailbox allows it.
 
 ## Related projects and future directions
 
