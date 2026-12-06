@@ -82,7 +82,7 @@ The relay multiplexes multiple independent logical peer sessions into the ESP's 
 | Relay | Registration and admission, connection multiplexing, binary forwarding |
 | Wi-Fi / Internet | IP connectivity for the outbound device and browser connections |
 
-The diagrams above describe the legacy TTY/Quick Tunnel route. Firmware v22 can also use native MQTT, NATS, and Nostr brokers. STOMP, Centrifugo, and HTTPS polling are available when enabled in the sketch and configured with compatible providers. The bundled public broker addresses are for testing. Configure a shared provider for the node and the browser before deploying.
+The diagrams above describe the legacy TTY/Quick Tunnel route. Firmware v22 can also use native MQTT, NATS, and Nostr brokers. STOMP, Centrifugo, and HTTPS polling are available when enabled in the sketch and configured with compatible providers. The stock sketch uses the [production registry](providers.production.json), with the managed TTY NATS endpoint and independent Nostr relays. The public TTY page includes the matching native firmware routes.
 
 ## Firmware and interpreter
 
@@ -598,7 +598,7 @@ Serial commands at 115200 baud:
 
 **Validation status.** A physical v22 build joined its saved Wi-Fi and preserved its key. Chromium completed a Noise handshake and ran `/who` over NATS, STOMP, and an independent HTTPS mailbox with Pointblank DNS blocked. The HTTPS case used a compact CA bundle. The board rejected a trusted chain with a mismatched name and a certificate from an untrusted issuer, then connected to the approved HTTPS provider. Wi-Fi roaming, peer capacity, and physical tests for the remaining carriers are pending.
 
-With Arduino-ESP32 3.3.12, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,299,182 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The board served the complete setup page from the compressed build and reported its existing relay key and saved Wi-Fi profiles. The compressed page lives in program flash and expands on a setup request.
+With Arduino-ESP32 3.3.12, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,298,996 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The physical board kept its relay key after the upgrade, registered through the public Coracle Nostr relay, and exchanged encrypted chat input and output with Chromium. The compressed setup page lives in program flash and expands on a setup request.
 
 A generated registry enabling every native route family used **1,304,554 bytes** with the SDK CA bundle and **1,236,098 bytes** with a 528-byte test bundle containing two roots. Both builds use the same stock partition table. HTTPS polling uses the mailbox's length-delimited binary protocol over a verified TLS connection. It bounds header and response sizes and keeps a connection open when the mailbox allows it.
 

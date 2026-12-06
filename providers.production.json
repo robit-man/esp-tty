@@ -1,0 +1,17 @@
+{
+  "legacyRelay": false,
+  "routes": [
+    {
+      "type": "nats",
+      "url": "wss://tty.pointblankllc.com/v1/carriers/nats"
+    },
+    {
+      "type": "nostr",
+      "url": "wss://relay.nostr.net/"
+    },
+    {
+      "type": "nostr",
+      "url": "wss://bucket.coracle.social/"
+    }
+  ]
+}
