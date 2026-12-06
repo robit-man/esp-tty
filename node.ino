@@ -759,7 +759,8 @@ static bool nostrEvent(const String &topic,const uint8_t *data,size_t n,bool pro
 static void nostrConnected(){
   nostrProbe="";memset(nostrSeen,0,sizeof nostrSeen);nostrSeenAt=0;wipe(nostrSecret,32);
   if(!nostrKey()){relayDiagnostic("Nostr unavailable: secp256k1 not supported");routeFailed=true;return;}
-  String req="[\"REQ\",\"tty\",{\"kinds\":["+String(NOSTR_KIND)+"],\"#t\":[\""+meshTopic+".in\"],\"limit\":0,\"since\":"+String((unsigned long)time(nullptr)-5)+"}]";
+  // Some relays discard ephemeral events unless a matching subscription exists.
+  String req="[\"REQ\",\"tty\",{\"kinds\":["+String(NOSTR_KIND)+"],\"#t\":[\""+meshTopic+".in\",\""+meshTopic+".probe\"],\"limit\":0,\"since\":"+String((unsigned long)time(nullptr)-5)+"}]";
   brokerStage=1;if(!ws.sendTXT(req))routeFailed=true;
 }
 static void nostrFeed(const uint8_t *data,size_t n){
@@ -771,7 +772,11 @@ static void nostrFeed(const uint8_t *data,size_t n){
     if(!nostrEvent(meshTopic+".probe",probe,sizeof probe,true))routeFailed=true;
   }else if(!strcmp(type,"OK")){
     if(!doc[2].is<bool>())return;
-    if(!doc[2].as<bool>()){relayDiagnostic("Nostr relay rejected an event; pausing this route");routeBlockedUntil[routeIndex]=millis()+900000;routeFailed=true;return;}
+    if(!doc[2].as<bool>()){
+      const char *reason=doc[3]|"";
+      if(brokerStage==3&&!strncmp(reason,"mute:",5))return;
+      relayDiagnostic("Nostr relay rejected an event; pausing this route");routeBlockedUntil[routeIndex]=millis()+900000;routeFailed=true;return;
+    }
     if(brokerStage==2&&nostrProbe==String(doc[1]|""))brokerReady();
   }else if(!strcmp(type,"CLOSED")||!strcmp(type,"AUTH")){
     relayDiagnostic("Nostr relay requires unsupported policy/authentication");routeBlockedUntil[routeIndex]=millis()+900000;routeFailed=true;
