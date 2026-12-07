@@ -18,6 +18,8 @@ The ESP32 performs the application logic, authentication, cryptography, peer man
 
 - [Architecture](#architecture)
 - [Firmware and interpreter](#firmware-and-interpreter)
+- [GPIO console and peripheral buses](#gpio-console)
+- [Arduino library specification](docs/arduino-library.md)
 - [Installation and onboarding](#installation-and-onboarding)
 - [Multiple saved Wi-Fi networks](#multiple-saved-wi-fi-networks)
 - [Identity and discovery specification](#identity-and-discovery-specification)
@@ -117,7 +119,7 @@ Open the generated `/tmp/tty-node/tty-node.ino`. STOMP, Centrifugo and HTTPS pol
 
 ### Smaller TLS trust store
 
-The stock sketch uses Arduino's full ESP-IDF CA bundle. For a deployment with a fixed set of providers, generate a smaller `x509_crt_bundle` with the [ESP-IDF 5.5.5 bundle tool](https://github.com/espressif/esp-idf/blob/v5.5.5/components/mbedtls/esp_crt_bundle/gen_crt_bundle.py) and the PEM files for every configured provider's trusted root, including any legacy fallback. Build with the generated sketch as usual.
+For a deployment with a fixed set of providers, generate a smaller `x509_crt_bundle` with the [ESP-IDF 5.5.5 bundle tool](https://github.com/espressif/esp-idf/blob/v5.5.5/components/mbedtls/esp_crt_bundle/gen_crt_bundle.py) and the PEM files for every configured provider's trusted root, including any legacy fallback. Build with the generated sketch as usual.
 
 ```sh
 python3 /path/to/gen_crt_bundle.py --input /path/to/roots.pem
@@ -146,13 +148,36 @@ Connect in TTY with the node's existing relay key. Use `clear` to clear the term
 | `gpio profile use NAME` | Apply a saved profile immediately |
 | `gpio profile boot NAME` | Apply this profile on future boots. Use `off` to disable auto-apply |
 | `gpio profile delete NAME` | Delete a saved profile |
-| `gpio reset` | Release the live pins and clear their labels while keeping saved profiles |
+| `gpio reset` | Close the GPIO buses, release the live pins, and clear their labels while keeping saved profiles |
 
 The Arduino board selection determines the pin map. ESP-TTY displays it alongside the detected chip model. XIAO ESP32-C3, C6, and S3 show the physical header with USB at the top. ESP32, ESP32-C3, C6, S2, and S3 Dev Module targets show a logical map of chip GPIO numbers because header layouts vary. Use a board pad name or a chip GPIO number from the map. ADC1-capable pins support raw 12-bit readings. USB, flash, RF, boot, and other board-reserved signals stay under board control. These are 3.3 V pins. [XIAO ESP32-C6 pinout](https://wiki.seeedstudio.com/xiao_esp32c6_getting_started/) · [ESP32 GPIO capabilities](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/peripherals/gpio.html)
 
-`gpio mode LED pwm 128` sets a 1 kHz square wave on a newly configured PWM pin. `gpio osc LED square 500 128` sets 500 Hz and about 50% high duty. A higher level spends more time with an active-low LED off. `gpio osc D1 sine 10 200` sets a 10 Hz PWM envelope with peak level 200. Sine, triangle, and saw use a 31.25 kHz carrier and support 1–100 Hz envelopes. Use a low-pass filter to recover the analog envelope. Concurrent PWM outputs depend on the chip's LEDC channels and available timers. [Espressif LEDC](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/ledc.html)
+`gpio mode LED pwm 128` sets a 1 kHz square wave on a newly configured PWM pin. `gpio osc LED square 500 128` sets 500 Hz and about 50% high duty. `gpio osc LED square 12.375 128` sets a fractional frequency. A higher level spends more time with an active-low LED off. `gpio osc D1 sine 0.5 200` sets a 0.5 Hz PWM envelope with peak level 200. Sine, triangle, and saw use a 31.25 kHz carrier. Shaped and fractional square waves support 0.001–100 Hz with a 4 kHz update timer. Whole-Hz square waves use the hardware LEDC frequency range. Use a low-pass filter to recover the analog envelope. Concurrent PWM outputs depend on the chip's LEDC channels and available timers. [Espressif LEDC](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/ledc.html)
 
 The watch view updates when readings or pin configuration change. Use another terminal or MCP client to make changes while the watch is open. Profiles persist in NVS, with four slots per node. Save explicitly to persist an edit. The default boot leaves GPIOs released.
+
+### Peripheral buses
+
+Use the board pad names shown by `pinmap`. Start a bus on released pins, then exchange hexadecimal byte pairs. The bus owns its pins until `off` or `gpio reset`. `gpio i2c status`, `gpio spi status`, and `gpio uart status` show current assignments. Bus settings are live and start off on boot.
+
+| Task | Example |
+| --- | --- |
+| Start and scan I²C | `gpio i2c on D4 D5`, then `gpio i2c scan` |
+| Read two bytes from I²C address 0x48 | `gpio i2c read 0x48 2` |
+| Write register 0x01 followed by 0x80 | `gpio i2c write 0x48 0180` |
+| Select register 0x00 and read two bytes with a repeated start | `gpio i2c xfer 0x48 00 2` |
+| Start SPI in mode 0 and exchange bytes | `gpio spi on D4 D5 D6 D7 1000000 0`, then `gpio spi xfer 9f000000` |
+| Start UART, send bytes, and read what's available | `gpio uart on D6 D7 115200`, then `gpio uart write 48690d0a` and `gpio uart read 32` |
+
+The examples reuse pads. Turn the previous bus off before trying another example. I²C uses seven-bit addresses from 0x08 to 0x77, requires SDA and SCL pull-ups to 3.3 V, and supports single-controller operation and clock stretching. It uses software timing with a nominal 10–100 kHz setting and a 100 kHz default. Actual clock timing depends on GPIO overhead and system scheduling. SPI uses MSB-first, modes 0–3, an active-low chip select, and a 1 kHz–10 MHz configured clock. UART uses 8N1 on UART1 at 1,200–2,000,000 baud.
+
+Each transfer takes up to 64 bytes in either direction. SPI reception is the same length as transmission. UART and USB reads return up to the requested count immediately. Check `written` and retry any unsent suffix when ready. UART uses the hardware FIFO and reports `overrun:true` if bytes overflow it. It suits exchanges that fit the FIFO or sources paced by their application protocol.
+
+### USB CDC serial bridge
+
+Plug the ESP into the computer that will use it as a USB serial device. On firmware built with **USB CDC On Boot**, open the device's serial port in raw mode at 115200 and send the single byte `b` while the local console is active. Wait for `USB bridge on`. The physical serial connection now carries application bytes. From the remote TTY session, use `gpio usb status`, `gpio usb write HEX`, and `gpio usb read COUNT`, or the corresponding MCP tool. Reset the ESP to return to the provisioning console.
+
+The connected computer sees a real serial device such as `/dev/ttyACM0`, `/dev/cu.*`, or `COM*`. When that computer runs TTY in a Web Serial browser, the existing pane USB picker can attach the ESP serial port to a Quick Tunnel host as a PTY. The XIAO ESP32-C6's built-in USB controller provides serial and JTAG. Other USB device classes need hardware with the relevant USB capability. [TTY Web Serial bridge](https://github.com/robit-man/tty#serial-device-passthrough) · [ESP32-C6 USB controller](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c6/api-guides/usb-serial-jtag-console.html)
 
 ### Structured GPIO API and MCP
 
@@ -165,7 +190,13 @@ Use a Noise control frame with JSON `{"type":"hello","v":1,"user":"gpio-agent","
 
 Every request has a nonzero unsigned 32-bit `id`. Each reply echoes that ID and carries `ok`, or `ok:false` with an `error`. Supported operations are `list`, `read`, `mode`, `write`, `osc`, `label`, `reset`, `profiles`, `profile-save`, `profile-use`, `profile-delete` and `profile-boot`. Profile operations use `name`. `list` returns `board`, `chip`, and `pins`. If it also returns a `next` offset, send that offset as `start` in another `list` request. Access follows the node's existing relay key and room password policy.
 
-An oscillator request uses `waveform`, `frequencyHz`, and optional `value`. PWM pin results include the configured `waveform`, `frequencyHz`, and output `level`. `value` is the duty readback for square PWM and the configured peak level for other waveforms. Shaped waveform results also expose the instantaneous hardware `duty`.
+An oscillator request uses `waveform`, a numeric `frequencyHz`, and optional `value`. PWM pin results include the configured `waveform`, `frequencyHz`, and output `level`. Frequencies are stored to 0.001 Hz in v3 profiles. The firmware loads older integer-frequency profiles. `value` is the hardware duty readback for whole-Hz square PWM and the configured level for software-timed waveforms, which also expose instantaneous `duty`.
+
+Bus requests use `op` set to `i2c`, `spi`, `uart`, or `usb` and an `action` from the console commands. Start requests use named pins, optional `hz` or `baud`, and optional SPI `mode`. Transfers use `hex`, `count`, and numeric I²C `address` where applicable. Reads and transfers return `hex` and `count`. Scans return the numeric `addresses` array.
+
+```json
+{"type":"gpio","v":1,"id":2,"op":"i2c","action":"xfer","address":72,"hex":"00","count":2}
+```
 
 Use TTY's local stdio MCP server for direct structured access from an agent. It uses the same encrypted protocol, so the node needs only its normal outbound broker connection. [Set up GPIO MCP](https://github.com/robit-man/tty#esp-tty-gpio-mcp)
 
@@ -642,7 +673,7 @@ Serial commands at 115200 baud:
 
 **Validation status.** A physical v22 build joined its saved Wi-Fi and preserved its key. Chromium completed a Noise handshake and ran `/who` over NATS, STOMP, and an independent HTTPS mailbox with Pointblank DNS blocked. The HTTPS case used a compact CA bundle. The board rejected a trusted chain with a mismatched name and a certificate from an untrusted issuer, then connected to the approved HTTPS provider. Wi-Fi roaming, peer capacity, and physical tests for the remaining carriers are pending.
 
-With Arduino-ESP32 3.3.13, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,293,865 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The flashed board kept its relay key and registered directly with the managed NATS endpoint. The live Chromium and stdio MCP tests verified LEDC duty readback, changing hardware duty for a shaped waveform, saved waveform and frequency, pin maps, command recall, and cursor editing. The five Dev Module targets and XIAO C3 and S3 also compile on Arduino-ESP32 3.3.12. The physical tests used the XIAO C6.
+With Arduino-ESP32 3.3.13, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,309,507 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The flashed board kept its relay key and registered with the managed NATS route. Live Chromium and stdio MCP tests verified fractional oscillators and profile recall, pin maps, command recall, cursor editing, an empty I²C scan and NACK handling, SPI transfers, UART writes, and binary USB CDC in both directions. A temporary internal hardware loopback build verified 64-byte SPI transfers in modes 0–3 and 64-byte UART transfers at 1,200, 9,600, 115,200 and 2,000,000 baud. The five Dev Module targets and XIAO C3 and S3 compile on Arduino-ESP32 3.3.12. Peripheral register access with an attached I²C device is pending.
 
 A generated registry enabling every native route family used **1,304,554 bytes** with the SDK CA bundle and **1,236,098 bytes** with a 528-byte test bundle containing two roots. Both builds use the same stock partition table. HTTPS polling uses the mailbox's length-delimited binary protocol over a verified TLS connection. It bounds header and response sizes and keeps a connection open when the mailbox allows it.
 

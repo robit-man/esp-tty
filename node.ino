@@ -37,11 +37,16 @@
 #include <esp_timer.h>
 #include <esp_crt_bundle.h>
 #include <driver/gpio.h>
+#include <hal/uart_ll.h>
+#include <esp_rom_gpio.h>
+#include <esp_private/periph_ctrl.h>
+#include <soc/gpio_sig_map.h>
 #include <esp_adc/adc_oneshot.h>
 #include <Preferences.h>
 #include <LittleFS.h>
 #include <WebSocketsClient.h>
 #include <ArduinoJson.h>
+#include <SPI.h>
 #include <esp_random.h>
 #include <mbedtls/md.h>
 #include <mbedtls/error.h>
@@ -96,6 +101,7 @@ static bool wire(Peer &p,const uint8_t *data,size_t n);
 static bool secure(Peer &p,uint8_t type,const char *s,size_t n);
 static bool output(Peer &p,const char *s);
 static bool control(Peer &p,const char *s);
+static Print &localLog();
 static bool gpioApply(unsigned i,const PinSetting &next);
 static bool gpioApplyProfile(const PinSetting *pins);
 static bool gpioSave(const PinStore &next);
@@ -1594,7 +1600,7 @@ static String relayDetail="Not started";
 static uint32_t relayUpgradeAt=0;
 static void relayDiagnostic(const String &message){
   if(relayDetail==message)return;
-  relayDetail=message;Serial.print("Relay detail: ");Serial.println(relayDetail);
+  relayDetail=message;localLog().print("Relay detail: ");localLog().println(relayDetail);
 }
 class DiagnosticWebSocket : public WebSocketsClient {
 public:
@@ -1626,7 +1632,7 @@ public:
       if(code==-0x2700)relayDiagnostic("TLS certificate verification failed (-9984); check UTC and network interception");
       else if(code)relayDiagnostic("TCP/TLS error "+String(code)+" (check serial)");
       else relayDiagnostic("TCP/TLS connection failed (DNS, firewall or timeout)");
-      if(code)Serial.printf("SSL lastError %d: %.95s\n",code,error);
+      if(code)localLog().printf("SSL lastError %d: %.95s\n",code,error);
     }
   }
 };
@@ -1807,16 +1813,17 @@ static constexpr uint8_t gpioPins[]={255};
 static constexpr bool gpioSupported=gpioPins[0]!=255;
 static constexpr unsigned gpioCount=sizeof gpioPins, gpioProfiles=4;
 static constexpr unsigned gpioPwmHz=1000, gpioCarrierHz=31250, gpioWaveTickUs=250;
+static constexpr uint32_t gpioTimedMax=100000;
 enum GPIOMode : uint8_t { PinOff, PinIn, PinUp, PinDown, PinOut, PinDrain, PinAnalog, PinPWM };
 static const char *const gpioModes[]={"off","in","pullup","pulldown","out","open-drain","analog","pwm"};
 enum GPIOWave : uint8_t { WaveSquare, WaveSine, WaveTriangle, WaveSaw };
 static const char *const gpioWaves[]={"square","sine","triangle","saw"};
 static_assert(gpioCount*60+100<FRAME,"GPIO table must fit an encrypted terminal frame");
-static const char gpioProfileKey[]="gpio-v2";
-struct PinSetting { uint8_t mode, level; char label[17]; uint8_t wave; uint32_t hz; };
+static const char gpioProfileKey[]="gpio-v3";
+struct PinSetting { uint8_t mode, level; char label[17]; uint8_t wave; uint32_t milliHz; };
 struct PinProfile { char name[16]; PinSetting pins[gpioCount]; };
 struct PinStore { uint32_t version; uint8_t boot; PinProfile entries[gpioProfiles]; };
-static PinStore pinStore{2};
+static PinStore pinStore{3};
 static PinSetting pinSettings[gpioCount]{};
 static adc_oneshot_unit_handle_t gpioADC=nullptr;
 static SemaphoreHandle_t gpioWaveLock=nullptr;
@@ -1855,9 +1862,39 @@ static bool gpioModeAllowed(unsigned i,unsigned mode){
   if(mode==PinAnalog)return gpioAnalogChannel(i)>=0;
   return mode==PinIn||GPIO_IS_VALID_OUTPUT_GPIO(gpioPins[i]);
 }
-static unsigned gpioSignalHz(const PinSetting &pin){return pin.hz?pin.hz:gpioPwmHz;}
-static bool gpioShaped(const PinSetting &pin){return pin.mode==PinPWM&&pin.wave!=WaveSquare;}
-static unsigned gpioPwmFrequency(const PinSetting &pin){return gpioShaped(pin)?gpioCarrierHz:gpioSignalHz(pin);}
+static uint32_t gpioSignalFrequency(const PinSetting &pin){return pin.milliHz?pin.milliHz:gpioPwmHz*1000;}
+static bool gpioTimed(const PinSetting &pin){
+  return pin.mode==PinPWM&&(pin.wave!=WaveSquare||gpioSignalFrequency(pin)%1000);
+}
+static unsigned gpioPwmFrequency(const PinSetting &pin){
+  return gpioTimed(pin)?gpioCarrierHz:gpioSignalFrequency(pin)/1000;
+}
+static uint32_t gpioParseFrequency(double hz){
+  if(!(hz>=0.001&&hz<=UINT32_MAX/1000.0))return 0;
+  return (uint32_t)(hz*1000+0.5);
+}
+static uint32_t gpioParseHzText(const char *text){
+  uint32_t value=0,scale=1000;
+  bool dot=false;
+  for(;*text;text++){
+    if(*text=='.'&&!dot){dot=true;continue;}
+    if(*text<'0'||*text>'9')return 0;
+    if(dot&&!(scale/=10))return 0;
+    const unsigned digit=(*text-'0')*scale, multiplier=dot?1:10;
+    if(value>(UINT32_MAX-digit)/multiplier)return 0;
+    value=value*multiplier+digit;
+  }
+  return value;
+}
+static const char *gpioFormatFrequency(uint32_t milliHz,char *text){
+  unsigned whole=milliHz/1000, fraction=milliHz%1000;
+  if(!fraction)snprintf(text,16,"%u",whole);
+  else{
+    size_t len=snprintf(text,16,"%u.%03u",whole,fraction);
+    while(text[len-1]=='0')text[--len]=0;
+  }
+  return text;
+}
 static void gpioWaveTick(void*){
   static const uint8_t sine[]={
     128,152,176,198,218,234,245,253,255,253,245,234,218,198,176,152,
@@ -1867,11 +1904,14 @@ static void gpioWaveTick(void*){
   const uint64_t at=esp_timer_get_time();
   for(unsigned i=0;i<gpioCount;i++){
     const auto &pin=pinSettings[i];
-    if(!gpioShaped(pin))continue;
-    const unsigned phase=((at*gpioSignalHz(pin))%1000000)*256/1000000;
+    if(!gpioTimed(pin))continue;
+    static constexpr uint64_t period=1000000000;
+    const uint64_t elapsed=(at*gpioSignalFrequency(pin))%period;
+    const unsigned phase=elapsed*256/period;
     const unsigned sample=pin.wave==WaveSine?sine[phase>>3]:
       pin.wave==WaveTriangle?(phase<128?2*phase:511-2*phase):phase;
-    const int duty=(sample*pin.level+127)/255;
+    const int duty=pin.wave==WaveSquare?(elapsed*255<period*pin.level?255:0):
+      (sample*pin.level+127)/255;
     if(duty!=gpioLastDuty[i]&&ledcWrite(gpioPins[i],duty))gpioLastDuty[i]=duty;
   }
   xSemaphoreGive(gpioWaveLock);
@@ -1901,12 +1941,12 @@ static bool gpioDrive(unsigned i,const PinSetting &next){
     const bool attach=current.mode!=PinPWM||gpioPwmFrequency(current)!=gpioPwmFrequency(next);
     if(attach&&current.mode==PinPWM&&!ledcDetach(pin))return false;
     if((!attach||ledcAttach(pin,gpioPwmFrequency(next),8))&&
-       (gpioShaped(next)||ledcWrite(pin,next.level)))return true;
+       (gpioTimed(next)||ledcWrite(pin,next.level)))return true;
     if(attach){
       ledcDetach(pin);
       if(current.mode==PinPWM){
         if(ledcAttach(pin,gpioPwmFrequency(current),8)){
-          if(!gpioShaped(current))ledcWrite(pin,current.level);
+          if(!gpioTimed(current))ledcWrite(pin,current.level);
           gpioLastDuty[i]=-1;
         }else{gpioDigitalConfig(pin,PinOff);pinSettings[i]={};}
       }else{
@@ -1923,13 +1963,13 @@ static bool gpioDrive(unsigned i,const PinSetting &next){
   return true;
 }
 static bool gpioApply(unsigned i,const PinSetting &next){
-  if(gpioShaped(next)&&!gpioStartWaveTimer())return false;
+  if(gpioTimed(next)&&!gpioStartWaveTimer())return false;
   if(gpioWaveLock)xSemaphoreTake(gpioWaveLock,portMAX_DELAY);
   bool ok=gpioDrive(i,next);
   if(ok){pinSettings[i]=next;gpioLastDuty[i]=-1;}
   if(gpioWaveLock)xSemaphoreGive(gpioWaveLock);
   if(gpioWaveTimer&&esp_timer_is_active(gpioWaveTimer)&&
-     std::none_of(pinSettings,pinSettings+gpioCount,gpioShaped))esp_timer_stop(gpioWaveTimer);
+     std::none_of(pinSettings,pinSettings+gpioCount,gpioTimed))esp_timer_stop(gpioWaveTimer);
   return ok;
 }
 static bool gpioApplySet(const PinSetting *pins){
@@ -1950,13 +1990,22 @@ static void gpioLoad(){
   PinStore saved{};
   const size_t stored=prefs.getBytesLength(gpioProfileKey);
   if(stored!=sizeof saved||prefs.getBytes(gpioProfileKey,&saved,sizeof saved)!=sizeof saved){
+    if(stored)return;
+    if(prefs.getBytesLength("gpio-v2")==sizeof saved&&
+       prefs.getBytes("gpio-v2",&saved,sizeof saved)==sizeof saved&&saved.version==2){
+      for(auto &profile:saved.entries)for(auto &pin:profile.pins){
+        if(pin.milliHz>UINT32_MAX/1000)return;
+        pin.milliHz*=1000;
+      }
+      saved.version=3;
+    }else{
 #if defined(ARDUINO_XIAO_ESP32C6)
     struct LegacyPin { uint8_t mode,level; char label[17]; };
     struct LegacyStore { uint32_t version; uint8_t boot; struct { char name[16]; LegacyPin pins[12]; } entries[gpioProfiles]; };
     LegacyStore legacy{};
-    if(stored||prefs.getBytesLength("gpio-v1")!=sizeof legacy||
+    if(prefs.getBytesLength("gpio-v1")!=sizeof legacy||
        prefs.getBytes("gpio-v1",&legacy,sizeof legacy)!=sizeof legacy||legacy.version!=1)return;
-    saved.version=2;saved.boot=legacy.boot;
+    saved={};saved.version=3;saved.boot=legacy.boot;
     for(unsigned slot=0;slot<gpioProfiles;slot++){
       auto &dst=saved.entries[slot];const auto &src=legacy.entries[slot];
       memcpy(dst.name,src.name,sizeof dst.name);
@@ -1968,21 +2017,22 @@ static void gpioLoad(){
 #else
     return;
 #endif
+    }
   }
-  if(saved.version!=2||saved.boot>gpioProfiles)return;
+  if(saved.version!=3||saved.boot>gpioProfiles)return;
   for(const auto &profile:saved.entries){
     if(!profile.name[0])continue;
     if(!gpioText(profile.name,sizeof profile.name,true))return;
     for(unsigned i=0;i<gpioCount;i++){
       const auto &pin=profile.pins[i];
       if(!gpioModeAllowed(i,pin.mode)||(pin.mode!=PinPWM&&pin.level>1)||pin.wave>WaveSaw||
-         (gpioShaped(pin)&&(!pin.hz||pin.hz>100))||
+         (gpioTimed(pin)&&gpioSignalFrequency(pin)>gpioTimedMax)||
          !gpioText(pin.label,sizeof pin.label,false))return;
     }
   }
   if(saved.boot&&!saved.entries[saved.boot-1].name[0])return;
   pinStore=saved;
-  if(saved.boot&&!gpioApplyProfile(saved.entries[saved.boot-1].pins))Serial.println("GPIO boot profile could not be applied.");
+  if(saved.boot&&!gpioApplyProfile(saved.entries[saved.boot-1].pins))localLog().println("GPIO boot profile could not be applied.");
 }
 static bool gpioSave(const PinStore &next){
   if(prefs.putBytes(gpioProfileKey,&next,sizeof next)!=sizeof next)return false;
@@ -2008,10 +2058,315 @@ static int gpioLookup(JsonVariantConst pin){
   }
   return -1;
 }
+
+enum GpioBus : uint8_t { BusI2C, BusSPI, BusUART, BusUSB, BusCount };
+static const char *const busNames[]={"i2c","spi","uart","usb"};
+static const char *const busPins[][4]={{"sda","scl"},{"sck","mosi","miso","cs"},{"tx","rx"},{}};
+static constexpr uint8_t busPinCount[]={2,4,2,0};
+static constexpr uint32_t busDefaultRate[]={100000,1000000,115200};
+static constexpr uint32_t busMinRate[]={10000,1000,1200}, busMaxRate[]={100000,10000000,2000000};
+static constexpr unsigned busBytes=64;
+struct GpioBusConfig { bool enabled; uint8_t pins[4],mode; uint32_t rate; };
+static GpioBusConfig gpioBuses[BusCount]{};
+static bool usbBridge=false;
+
+// Open-drain, single-controller I2C. Keeping this out of the SDK driver
+// preserves space for the encrypted transports on the stock C6 partition.
+struct GpioI2c {
+  gpio_num_t sda,scl;
+  unsigned halfUs;
+  int64_t deadline;
+
+  bool raiseClock(){
+    gpio_set_level(scl,1);
+    while(!gpio_get_level(scl))if(esp_timer_get_time()>=deadline)return false;
+    delayMicroseconds(halfUs);
+    return true;
+  }
+  bool start(){
+    gpio_set_level(sda,1);
+    delayMicroseconds(halfUs);
+    if(!raiseClock()||!gpio_get_level(sda))return false;
+    gpio_set_level(sda,0);
+    delayMicroseconds(halfUs);
+    gpio_set_level(scl,0);
+    return true;
+  }
+  bool stop(){
+    gpio_set_level(sda,0);
+    delayMicroseconds(halfUs);
+    const bool ok=raiseClock();
+    gpio_set_level(sda,1);
+    delayMicroseconds(halfUs);
+    return ok&&gpio_get_level(sda);
+  }
+  int shiftBit(bool high){
+    gpio_set_level(sda,high);
+    delayMicroseconds(halfUs);
+    if(!raiseClock())return -1;
+    const int sample=gpio_get_level(sda);
+    gpio_set_level(scl,0);
+    return sample;
+  }
+  esp_err_t write(uint8_t byte){
+    for(unsigned mask=128;mask;mask>>=1)if(shiftBit(byte&mask)<0)return ESP_ERR_TIMEOUT;
+    const int nack=shiftBit(true);
+    return nack<0?ESP_ERR_TIMEOUT:nack?ESP_ERR_NOT_FOUND:ESP_OK;
+  }
+  esp_err_t read(uint8_t &byte,bool last){
+    byte=0;
+    for(unsigned j=0;j<8;j++){
+      const int sample=shiftBit(true);
+      if(sample<0)return ESP_ERR_TIMEOUT;
+      byte=(byte<<1)|sample;
+    }
+    return shiftBit(last)<0?ESP_ERR_TIMEOUT:ESP_OK;
+  }
+};
+static esp_err_t gpioI2cTransfer(unsigned address,const uint8_t *tx,unsigned sent,uint8_t *rx,unsigned count){
+  const auto &bus=gpioBuses[BusI2C];
+  const unsigned half=(500000+bus.rate-1)/bus.rate;
+  GpioI2c link{(gpio_num_t)gpioPins[bus.pins[0]],(gpio_num_t)gpioPins[bus.pins[1]],
+    half,esp_timer_get_time()+20000+(sent+count+3)*18*half};
+  if(!link.start())return ESP_ERR_TIMEOUT;
+  esp_err_t result=ESP_OK;
+  if(sent||!count){
+    result=link.write(address<<1);
+    for(unsigned i=0;i<sent&&result==ESP_OK;i++)result=link.write(tx[i]);
+    if(count&&result==ESP_OK&&!link.start())result=ESP_ERR_TIMEOUT;
+  }
+  if(count&&result==ESP_OK){
+    result=link.write((address<<1)|1);
+    for(unsigned i=0;i<count&&result==ESP_OK;i++)result=link.read(rx[i],i+1==count);
+  }
+  return link.stop()?result:ESP_ERR_TIMEOUT;
+}
+
+static Print &localLog(){
+  // Leave physical USB entirely to the attached application while bridging.
+  class SilentPrint : public Print {
+    size_t write(uint8_t) override {return 1;}
+  };
+  static SilentPrint sink;
+  return usbBridge?static_cast<Print &>(sink):static_cast<Print &>(Serial);
+}
+static int gpioBusForPin(unsigned i){
+  for(unsigned b=0;b<BusUSB;b++)if(gpioBuses[b].enabled)
+    for(unsigned j=0;j<busPinCount[b];j++)if(gpioBuses[b].pins[j]==i)return b;
+  return -1;
+}
+static int gpioBusIndex(const char *name){
+  for(unsigned b=0;b<BusCount;b++)if(!strcmp(name,busNames[b]))return b;
+  return -1;
+}
+static const char *gpioPinMode(unsigned i){
+  int bus=gpioBusForPin(i);
+  return bus<0?gpioModes[pinSettings[i].mode]:busNames[bus];
+}
+static int busNibble(unsigned char c){
+  if(c>='0'&&c<='9')return c-'0';
+  c|=0x20;
+  return c>='a'&&c<='f'?c-'a'+10:-1;
+}
+static unsigned busDecode(const char *hex,uint8_t *bytes){
+  const unsigned len=strlen(hex);
+  if(!len||len>2*busBytes||(len&1))return 0;
+  for(unsigned i=0;i<len;i+=2){
+    int high=busNibble(hex[i]),low=busNibble(hex[i+1]);
+    if(high<0||low<0)return 0;
+    bytes[i/2]=(high<<4)|low;
+  }
+  return len/2;
+}
+static void busReceive(JsonObject out,const uint8_t *bytes,unsigned count){
+  static const char digits[]="0123456789abcdef";
+  char hex[busBytes*2+1];
+  for(unsigned i=0;i<count;i++){
+    hex[i*2]=digits[bytes[i]>>4];
+    hex[i*2+1]=digits[bytes[i]&15];
+  }
+  hex[count*2]=0;
+  out["count"]=count;out["hex"]=String(hex);
+}
+static void gpioBusStatus(unsigned b,JsonObject out){
+  const auto &bus=gpioBuses[b];
+  const bool enabled=b==BusUSB?usbBridge:bus.enabled;
+  out["enabled"]=enabled;
+  if(!enabled||b==BusUSB)return;
+  out[b==BusUART?"baud":"hz"]=bus.rate;
+  if(b==BusSPI)out["mode"]=bus.mode;
+  for(unsigned i=0;i<busPinCount[b];i++){
+    char name[7];out[busPins[b][i]]=String(gpioPad(bus.pins[i],name));
+  }
+}
+static bool gpioUartStart(uint8_t tx,uint8_t rx,unsigned baud){
+  gpio_set_level((gpio_num_t)tx,1);
+  if(!gpioDigitalConfig((gpio_num_t)tx,PinOut)||!gpioDigitalConfig((gpio_num_t)rx,PinUp))return false;
+  PERIPH_RCC_ATOMIC(){
+    uart_ll_enable_bus_clock(UART_NUM_1,true);
+    uart_ll_reset_register(UART_NUM_1);
+  }
+  auto *uart=UART_LL_GET_HW(UART_NUM_1);
+  uart_ll_sclk_enable(uart);
+#if SOC_UART_SUPPORT_XTAL_CLK
+  uart_ll_set_sclk(uart,SOC_MOD_CLK_XTAL);
+  const bool rateSet=uart_ll_set_baudrate(uart,baud,getXtalFrequencyMhz()*1000000);
+#else
+  uart_ll_set_sclk(uart,SOC_MOD_CLK_APB);
+  const bool rateSet=uart_ll_set_baudrate(uart,baud,getApbFrequency());
+#endif
+  if(!rateSet){
+    uart_ll_sclk_disable(uart);
+    PERIPH_RCC_ATOMIC(){uart_ll_enable_bus_clock(UART_NUM_1,false);}
+    return false;
+  }
+  uart_ll_set_data_bit_num(uart,UART_DATA_8_BITS);
+  uart_ll_set_parity(uart,UART_PARITY_DISABLE);
+  uart_ll_set_stop_bits(uart,UART_STOP_BITS_1);
+  uart_ll_disable_intr_mask(uart,UINT32_MAX);
+  esp_rom_gpio_connect_in_signal(rx,U1RXD_IN_IDX,false);
+  esp_rom_gpio_connect_out_signal(tx,U1TXD_OUT_IDX,false,false);
+  return true;
+}
+static const char *gpioBusStop(unsigned b){
+  auto &bus=gpioBuses[b];
+  if(!bus.enabled)return nullptr;
+  if(b==BusSPI)SPI.end();
+  if(b==BusUART){
+    auto *uart=UART_LL_GET_HW(UART_NUM_1);
+    if(!uart_ll_is_tx_idle(uart))return "UART is still transmitting. Try off again.";
+    uart_ll_rxfifo_rst(uart);
+    esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT,U1RXD_IN_IDX,false);
+    esp_rom_gpio_connect_out_signal(gpioPins[bus.pins[0]],SIG_GPIO_OUT_IDX,false,false);
+    uart_ll_sclk_disable(uart);
+    PERIPH_RCC_ATOMIC(){uart_ll_enable_bus_clock(UART_NUM_1,false);}
+  }
+  for(unsigned i=0;i<busPinCount[b];i++)gpioDigitalConfig((gpio_num_t)gpioPins[bus.pins[i]],PinOff);
+  bus={};
+  return nullptr;
+}
+static const char *gpioBusStart(unsigned b,JsonObjectConst req){
+  if(gpioBuses[b].enabled)return "Bus already on. Turn it off to change pins or speed.";
+  GpioBusConfig next{};
+  uint8_t pins[4];
+  for(unsigned j=0;j<busPinCount[b];j++){
+    const int i=gpioLookup(req[busPins[b][j]]);
+    const bool input=(b==BusSPI&&j==2)||(b==BusUART&&j==1);
+    if(i<0||!gpioModeAllowed(i,input?PinIn:PinOut))return "Unknown or unavailable bus pin";
+    if(pinSettings[i].mode!=PinOff||gpioBusForPin(i)>=0)return "Bus pin in use. Release it first.";
+    for(unsigned k=0;k<j;k++)if(next.pins[k]==i)return "Choose distinct bus pins";
+    next.pins[j]=i;pins[j]=gpioPins[i];
+  }
+  const auto rate=req[b==BusUART?"baud":"hz"];
+  const auto mode=req["mode"];
+  next.rate=rate|busDefaultRate[b];
+  next.mode=mode|0u;
+  if((!rate.isNull()&&!rate.is<uint32_t>())||next.rate<busMinRate[b]||next.rate>busMaxRate[b])
+    return "Bus clock or baud out of range";
+  if(b==BusSPI&&!mode.isNull()&&(!mode.is<uint8_t>()||mode.as<uint8_t>()>3))return "Use SPI mode 0-3";
+  bool ok=false;
+  if(b==BusI2C){
+    ok=true;
+    for(unsigned i=0;i<2;i++){
+      const auto pin=(gpio_num_t)pins[i];
+      gpio_set_level(pin,1);
+      ok=gpioDigitalConfig(pin,PinDrain)&&gpio_pullup_en(pin)==ESP_OK&&ok;
+    }
+  }
+  else if(b==BusSPI){
+    // Deassert chip select before enabling the clock and outputs.
+    gpio_set_level((gpio_num_t)pins[3],1);
+    gpioDigitalConfig((gpio_num_t)pins[3],PinOut);
+    ok=SPI.begin(pins[0],pins[2],pins[1],pins[3]);
+  }else ok=gpioUartStart(pins[0],pins[1],next.rate);
+  if(!ok){
+    for(unsigned j=0;j<busPinCount[b];j++)gpioDigitalConfig((gpio_num_t)pins[j],PinOff);
+    return "Could not start bus";
+  }
+  next.enabled=true;gpioBuses[b]=next;
+  return nullptr;
+}
+static const char *gpioBusCommand(unsigned b,JsonObjectConst req,JsonObject out){
+  const char *action=req["action"]|"status";
+  out["bus"]=busNames[b];
+  if(!strcmp(action,"status")){gpioBusStatus(b,out);return nullptr;}
+  if(b!=BusUSB&&(!strcmp(action,"on")||!strcmp(action,"off"))){
+    const char *error=action[1]=='n'?gpioBusStart(b,req):gpioBusStop(b);
+    if(!error)gpioBusStatus(b,out);
+    return error;
+  }
+  if(b==BusUSB?!usbBridge:!gpioBuses[b].enabled)
+    return b==BusUSB?"Enable USB bridge from the attached computer with b first":"Bus is off";
+  if(b==BusI2C&&!strcmp(action,"scan")){
+    JsonArray addresses=out["addresses"].to<JsonArray>();
+    for(unsigned a=8;a<=0x77;a++){
+      esp_err_t error=gpioI2cTransfer(a,nullptr,0,nullptr,0);
+      if(error==ESP_OK)addresses.add(a);
+      else if(error==ESP_ERR_TIMEOUT)return "I2C bus timed out";
+      if(a%16==0)yield();
+    }
+    return nullptr;
+  }
+  const bool read=!strcmp(action,"read"),write=!strcmp(action,"write"),transfer=!strcmp(action,"xfer");
+  if(!(b==BusSPI?transfer:read||write||(b==BusI2C&&transfer)))return "Unknown bus action";
+  static uint8_t tx[busBytes],rx[busBytes];
+  const unsigned sent=write||transfer?busDecode(req["hex"]|"",tx):0;
+  if((write||transfer)&&!sent)return "Use 1-64 bytes as hexadecimal pairs";
+  const unsigned count=req["count"]|0u;
+  if((read||(b==BusI2C&&transfer))&&(!req["count"].is<unsigned>()||!count||count>busBytes))
+    return "Read count must be 1-64";
+  if(b==BusI2C){
+    const unsigned addr=req["address"]|0u;
+    if(!req["address"].is<unsigned>()||addr<8||addr>0x77)return "Use an I2C address from 0x08 to 0x77";
+    esp_err_t error=gpioI2cTransfer(addr,tx,sent,rx,write?0:count);
+    if(error!=ESP_OK)return error==ESP_ERR_TIMEOUT?"I2C bus timed out":"I2C transaction failed or device did not acknowledge";
+    if(write)out["written"]=sent;
+    else busReceive(out,rx,count);
+  }else if(b==BusSPI){
+    const auto &bus=gpioBuses[b];
+    const auto cs=(gpio_num_t)gpioPins[bus.pins[3]];
+    SPI.beginTransaction(SPISettings(bus.rate,MSBFIRST,bus.mode));
+    gpio_set_level(cs,0);
+    SPI.transferBytes(tx,rx,sent);
+    gpio_set_level(cs,1);
+    SPI.endTransaction();
+    busReceive(out,rx,sent);
+  }else if(b==BusUART){
+    auto *uart=UART_LL_GET_HW(UART_NUM_1);
+    if(write){
+      const unsigned n=min((unsigned)uart_ll_get_txfifo_len(uart),sent);
+      uart_ll_write_txfifo(uart,tx,n);
+      out["written"]=n;
+    }else{
+      const unsigned n=min((unsigned)uart_ll_get_rxfifo_len(uart),count);
+      uart_ll_read_rxfifo(uart,rx,n);
+      busReceive(out,rx,n);
+      if(uart_ll_get_intraw_mask(uart)&UART_RXFIFO_OVF_INT_RAW_M){
+        out["overrun"]=true;
+        uart_ll_clr_intsts_mask(uart,UART_RXFIFO_OVF_INT_RAW_M);
+      }
+    }
+  }else{
+    if(write){
+      const unsigned ready=std::max(0,Serial.availableForWrite());
+      out["written"]=ready?Serial.write(tx,min(ready,sent)):0;
+    }else{
+      unsigned n=0;
+      while(n<count){
+        const int c=Serial.read();
+        if(c<0)break;
+        rx[n++]=c;
+      }
+      busReceive(out,rx,n);
+    }
+  }
+  return nullptr;
+}
+
 static int gpioValue(unsigned i){
   const auto mode=pinSettings[i].mode;
   if(mode==PinOff)return -1;
-  if(mode==PinPWM)return gpioShaped(pinSettings[i])?pinSettings[i].level:min(255u,(unsigned)ledcRead(gpioPins[i]));
+  if(mode==PinPWM)return gpioTimed(pinSettings[i])?pinSettings[i].level:min(255u,(unsigned)ledcRead(gpioPins[i]));
   if(mode==PinAnalog){
     if(!gpioADC){
       adc_oneshot_unit_init_cfg_t unit{};unit.unit_id=ADC_UNIT_1;
@@ -2028,14 +2383,14 @@ static int gpioValue(unsigned i){
 static void gpioPin(unsigned i,JsonObject out){
   char pad[7];out["pin"]=String(gpioPad(i,pad));
   out["gpio"]=gpioPins[i];
-  out["mode"]=gpioModes[pinSettings[i].mode];
+  out["mode"]=gpioPinMode(i);
   out["label"]=String(pinSettings[i].label);
   int value=gpioValue(i);
   if(value<0)out["value"]=nullptr;else out["value"]=value;
   if(gpioOutput(pinSettings[i].mode))out["level"]=pinSettings[i].level;
   if(pinSettings[i].mode==PinPWM){
-    out["frequencyHz"]=gpioSignalHz(pinSettings[i]);out["waveform"]=gpioWaves[pinSettings[i].wave];
-    if(gpioShaped(pinSettings[i]))out["duty"]=min(255u,(unsigned)ledcRead(gpioPins[i]));
+    out["frequencyHz"]=gpioSignalFrequency(pinSettings[i])/1000.0;out["waveform"]=gpioWaves[pinSettings[i].wave];
+    if(gpioTimed(pinSettings[i]))out["duty"]=min(255u,(unsigned)ledcRead(gpioPins[i]));
   }
   if(gpioAnalogChannel(i)>=0)out["adc"]=true;
   if(gpioReserved(i))out["reserved"]=true;
@@ -2073,6 +2428,8 @@ static const char *gpioProfileCommand(JsonObjectConst req,JsonObject out,const c
     }else{
       if(slot==gpioProfiles)return "Profile not found";
       if(use){
+        for(unsigned i=0;i<gpioCount;i++)if(next.entries[slot].pins[i].mode!=PinOff&&gpioBusForPin(i)>=0)
+          return "Profile uses an active bus pin";
         if(!gpioApplyProfile(next.entries[slot].pins))return "Could not apply GPIO profile";
         gpioProfileList(out);return nullptr;
       }
@@ -2089,6 +2446,8 @@ static const char *gpioProfileCommand(JsonObjectConst req,JsonObject out,const c
 static const char *gpioCommand(JsonObjectConst req,JsonObject out){
   if(!gpioSupported)return "GPIO pin map unavailable on this board";
   const char *op=req["op"]|"";
+  const int b=gpioBusIndex(op);
+  if(b>=0)return gpioBusCommand(b,req,out);
   if(!strcmp(op,"list")){
     unsigned start=req["start"]|0u;
     if((!req["start"].isNull()&&!req["start"].is<unsigned>())||start>=gpioCount)return "Invalid GPIO page";
@@ -2099,10 +2458,17 @@ static const char *gpioCommand(JsonObjectConst req,JsonObject out){
     if(end<gpioCount)out["next"]=end;
     return nullptr;
   }
-  if(!strcmp(op,"reset"))return gpioApplyProfile(nullptr)?nullptr:"Could not reset GPIO";
+  if(!strcmp(op,"reset")){
+    for(int bus=BusUART;bus>=BusI2C;bus--)if(const char *error=gpioBusStop(bus))return error;
+    return gpioApplyProfile(nullptr)?nullptr:"Could not reset GPIO";
+  }
   if(!strncmp(op,"profile",7))return gpioProfileCommand(req,out,op);
   int i=gpioLookup(req["pin"]);
   if(i<0)return "Unknown pin. Run pinmap for this board.";
+  if(gpioBusForPin(i)>=0){
+    if(!strcmp(op,"read")){gpioPin(i,out);return nullptr;}
+    if(strcmp(op,"label"))return "Pin belongs to an active bus";
+  }
   PinSetting setting=pinSettings[i];
   if(!strcmp(op,"mode")){
     const char *mode=req["mode"]|"";
@@ -2113,18 +2479,19 @@ static const char *gpioCommand(JsonObjectConst req,JsonObject out){
       else if(m==PinPWM&&setting.mode!=PinPWM)setting.level=setting.level?255:0;
       else if(m!=PinPWM&&setting.mode==PinPWM)setting.level=setting.level==255;
     }
-    if(m!=PinPWM||setting.mode!=PinPWM){setting.wave=WaveSquare;setting.hz=0;}
+    if(m!=PinPWM||setting.mode!=PinPWM){setting.wave=WaveSquare;setting.milliHz=0;}
     setting.mode=m;
   }else if(!strcmp(op,"osc")){
     if(!gpioModeAllowed(i,PinPWM))return "PWM unavailable on this pin";
     const char *wave=req["waveform"]|"";
     unsigned w=0;while(w<=WaveSaw&&strcmp(wave,gpioWaves[w]))w++;
     if(w>WaveSaw)return "Choose square, sine, triangle, or saw";
-    if(!req["frequencyHz"].is<uint32_t>()||!req["frequencyHz"].as<uint32_t>())return "Use a positive whole frequency in Hz";
-    const uint32_t hz=req["frequencyHz"];
-    if(w!=WaveSquare&&hz>100)return "Use 1-100 Hz for sine, triangle, or saw";
+    uint32_t frequency=req["frequencyHz"].is<double>()?gpioParseFrequency(req["frequencyHz"].as<double>()):0;
+    if(!frequency)return "Use a frequency of at least 0.001 Hz";
+    if((w!=WaveSquare||frequency%1000)&&frequency>gpioTimedMax)
+      return "Use 0.001-100 Hz for shaped waves or fractional square waves";
     if(setting.mode!=PinPWM)setting.level=255;
-    setting.mode=PinPWM;setting.wave=w;setting.hz=hz;
+    setting.mode=PinPWM;setting.wave=w;setting.milliHz=frequency;
   }else if(!strcmp(op,"write")){
     if(!gpioOutput(setting.mode))return "Set out, open-drain, or pwm mode first";
   }else if(!strcmp(op,"label")){
@@ -2163,9 +2530,12 @@ static void gpioMapCell(unsigned i,char *cell,size_t size,bool live){
     return;
   }
   char value[6]="-";int sample=gpioValue(i);if(sample>=0)snprintf(value,sizeof value,"%u",(unsigned)sample);
-  if(pinSettings[i].mode==PinPWM)
-    snprintf(cell,size,"%s %s %s %uHz",name,gpioWaves[pinSettings[i].wave],value,gpioSignalHz(pinSettings[i]));
-  else snprintf(cell,size,"%s %s %s",name,gpioModes[pinSettings[i].mode],value);
+  if(pinSettings[i].mode==PinPWM){
+    char frequency[16];
+    snprintf(cell,size,"%s %s %s %sHz",name,gpioWaves[pinSettings[i].wave],value,
+      gpioFormatFrequency(gpioSignalFrequency(pinSettings[i]),frequency));
+  }
+  else snprintf(cell,size,"%s %s %s",name,gpioPinMode(i),value);
 }
 static void gpioRender(Peer &p,bool live,bool map){
   if(map&&!gpioSupported){
@@ -2209,7 +2579,7 @@ static void gpioRender(Peer &p,bool live,bool map){
       const auto &pin=pinSettings[i];
       int read=gpioValue(i);if(read>=0)snprintf(value,sizeof value,"%u",(unsigned)read);
       len+=snprintf(screen+len,sizeof screen-len,"  %-6s  %4u  %-10s  %5s  %s\r\n",gpioPad(i,name),
-        gpioPins[i],gpioReserved(i)?"reserved":gpioModes[pin.mode],value,pin.label);
+        gpioPins[i],gpioReserved(i)?"reserved":gpioPinMode(i),value,pin.label);
     }
   }
   if(!live){output(p,screen);return;}
@@ -2226,6 +2596,13 @@ static char *gpioWord(char *&rest){
   if(*rest)*rest++=0;
   return word;
 }
+static void gpioBusNumber(JsonDocument &req,const char *key,char *&args){
+  const char *word=gpioWord(args);
+  if(!*word)return;
+  char *end;
+  const unsigned long value=strtoul(word,&end,word[0]=='0'&&(word[1]|32)=='x'?16:10);
+  req[key]=*end||word[0]=='-'?UINT32_MAX:value;
+}
 static void gpioConsole(Peer &p,char *args){
   if(!gpioSupported){output(p,"GPIO pin map unavailable on this board\r\n");return;}
   const char *op=gpioWord(args);
@@ -2238,7 +2615,20 @@ static void gpioConsole(Peer &p,char *args){
     return;
   }
   JsonDocument request,result;
-  if(!strcmp(op,"profile")){
+  const int bus=gpioBusIndex(op);
+  if(bus>=0){
+    const char *action=gpioWord(args);
+    if(*action)request["action"]=action;
+    if(!strcmp(action,"on")&&bus!=BusUSB){
+      for(unsigned i=0;i<busPinCount[bus];i++)request[busPins[bus][i]]=gpioWord(args);
+      gpioBusNumber(request,bus==BusUART?"baud":"hz",args);
+      if(bus==BusSPI)gpioBusNumber(request,"mode",args);
+    }
+    const bool read=!strcmp(action,"read"),write=!strcmp(action,"write"),xfer=!strcmp(action,"xfer");
+    if(bus==BusI2C&&(read||write||xfer))gpioBusNumber(request,"address",args);
+    if(write||xfer)request["hex"]=gpioWord(args);
+    if(read||(bus==BusI2C&&xfer))gpioBusNumber(request,"count",args);
+  }else if(!strcmp(op,"profile")){
     const char *action=gpioWord(args);
     if(!*action||!strcmp(action,"list"))op="profiles";
     else {
@@ -2254,9 +2644,7 @@ static void gpioConsole(Peer &p,char *args){
     if(!strcmp(op,"mode"))request["mode"]=gpioWord(args);
     if(!strcmp(op,"osc")){
       request["waveform"]=gpioWord(args);
-      const char *freq=gpioWord(args);char *end;
-      unsigned long hz=strtoul(freq,&end,10);
-      if(*freq&&*freq!='-'&&!*end)request["frequencyHz"]=hz;
+      request["frequencyHz"]=gpioParseHzText(gpioWord(args))/1000.0;
     }
     if(!strcmp(op,"label")){request["label"]=args+strspn(args," ");args+=strlen(args);}
     if(!strcmp(op,"mode")||!strcmp(op,"write")||!strcmp(op,"osc")){
@@ -2272,7 +2660,18 @@ static void gpioConsole(Peer &p,char *args){
   const char *error=gpioCommand(request.as<JsonObjectConst>(),result.to<JsonObject>());
   if(error){if(output(p,error))output(p,"\r\n");return;}
   char line[100];
-  if(result["profiles"].is<JsonArray>()){
+  if(bus>=0){
+    static char message[512];
+    if(result["addresses"].is<JsonArray>()){
+      size_t n=snprintf(message,sizeof message,"I2C addresses:");
+      for(unsigned addr:result["addresses"].as<JsonArray>())n+=snprintf(message+n,sizeof message-n," 0x%02x",addr);
+      snprintf(message+n,sizeof message-n,"%s\r\n",result["addresses"].size()?"":" (none)");
+      output(p,message);
+    }else{
+      serializeJson(result,message,sizeof message);
+      if(output(p,message))output(p,"\r\n");
+    }
+  }else if(result["profiles"].is<JsonArray>()){
     size_t n=snprintf(line,sizeof line,"Profiles:");
     for(const char *name:result["profiles"].as<JsonArray>())n+=snprintf(line+n,sizeof line-n," %s",name);
     snprintf(line+n,sizeof line-n,"%s\r\n",result["profiles"].size()?"":" (none)");
@@ -2283,10 +2682,13 @@ static void gpioConsole(Peer &p,char *args){
   }else if(result["pin"].is<const char *>()){
     char value[6]="-";
     if(result["value"].is<int>())snprintf(value,sizeof value,"%u",result["value"].as<unsigned>());
-    if(result["waveform"].is<const char *>())
-      snprintf(line,sizeof line,"%s (GPIO%u)  %s  %lu Hz  level %u  %s\r\n",result["pin"].as<const char *>(),
-        result["gpio"].as<unsigned>(),result["waveform"].as<const char *>(),result["frequencyHz"].as<unsigned long>(),
+    if(result["waveform"].is<const char *>()){
+      char frequency[16];
+      snprintf(line,sizeof line,"%s (GPIO%u)  %s  %s Hz  level %u  %s\r\n",result["pin"].as<const char *>(),
+        result["gpio"].as<unsigned>(),result["waveform"].as<const char *>(),
+        gpioFormatFrequency(gpioParseFrequency(result["frequencyHz"].as<double>()),frequency),
         result["level"].as<unsigned>(),result["label"].as<const char *>());
+    }
     else
       snprintf(line,sizeof line,"%s (GPIO%u)  %s  %s  %s\r\n",result["pin"].as<const char *>(),
         result["gpio"].as<unsigned>(),result["mode"].as<const char *>(),value,result["label"].as<const char *>());
@@ -2406,7 +2808,12 @@ static void submit(Peer &p){
       "gpio mode PIN off|in|pullup|pulldown|out|open-drain|analog|pwm [LEVEL]\r\n"
       "gpio osc PIN square|sine|triangle|saw HZ [LEVEL]\r\n"
       "gpio write PIN LEVEL   gpio label PIN [TEXT]\r\n"
-      "gpio profile list|save|use|delete|boot [NAME]\r\n\r\n"))return;
+      "gpio profile list|save|use|delete|boot [NAME]\r\n"
+      "gpio i2c on SDA SCL [HZ]  |  scan  |  off  |  status\r\n"
+      "gpio i2c read ADDR COUNT  |  write ADDR HEX  |  xfer ADDR HEX COUNT\r\n"
+      "gpio spi on SCK MOSI MISO CS [HZ] [MODE]  |  xfer HEX  |  off  |  status\r\n"
+      "gpio uart on TX RX [BAUD]  |  read COUNT  |  write HEX  |  off  |  status\r\n"
+      "gpio usb status  |  read COUNT  |  write HEX\r\n\r\n"))return;
     gpioRender(p,false,true);if(p.id[0])redraw(p);
     return;
   }
@@ -3016,7 +3423,7 @@ static bool loadProfiles(){
   memcpy(profiles.salt,cfg.salt,sizeof cfg.salt);memcpy(profiles.verifier,cfg.verifier,sizeof cfg.verifier);
   memcpy(profiles.entries[0].ssid,cfg.ssid,sizeof cfg.ssid);memcpy(profiles.entries[0].wifi,cfg.wifi,sizeof cfg.wifi);
   // Preserve original NVS blob; the next profile mutation writes the new format.
-  Serial.println("Legacy Wi-Fi configuration migrated in memory.");
+  localLog().println("Legacy Wi-Fi configuration migrated in memory.");
   return true;
 }
 static bool persistProfiles(const ProfileStore &next){
@@ -3081,7 +3488,7 @@ static void startDNS(){
     if(n)pkt.write(reply,n);
   });
   dnsOn=dns.listen(bindIP,53);
-  Serial.printf("Captive DNS: %s at %s\n",dnsOn?"ACTIVE":"FAILED",bindIP.toString().c_str());
+  localLog().printf("Captive DNS: %s at %s\n",dnsOn?"ACTIVE":"FAILED",bindIP.toString().c_str());
 }
 static void stopTunnel(){wipe(nostrSecret,32);if(tunnel){
 #if TTY_HTTP
@@ -3090,8 +3497,8 @@ if(ROUTES[routeIndex].kind==HTTP_ROUTE)pollStop();else
 ws.disconnect();tunnel=false;}routeFailed=false;routeRetry=false;brokerStage=0;brokerUsed=0;relayUpgradeAt=0;relayReady=false;allowPeers=false;clearPeers();}
 static void stopNAT(){if(natOn){WiFi.AP.enableNAPT(false);natOn=false;} }
 static bool apDNS(IPAddress resolver){return WiFi.softAPConfig(apIP,apIP,apMask,IPAddress(0,0,0,0),resolver);}
-static void localOnly(){stopNAT();stopDNS();if(portal){if(!apDNS(apIP))Serial.println("Setup DHCP/DNS config failed.");startDNS();}}
-static void logSetup(){Serial.printf("\nSetup Wi-Fi: %s (OPEN, no password)\nPortal: %s\n",apName.c_str(),setupURL().c_str());}
+static void localOnly(){stopNAT();stopDNS();if(portal){if(!apDNS(apIP))localLog().println("Setup DHCP/DNS config failed.");startDNS();}}
+static void logSetup(){localLog().printf("\nSetup Wi-Fi: %s (OPEN, no password)\nPortal: %s\n",apName.c_str(),setupURL().c_str());}
 // Avoid overlapping the upstream subnet (common with travel routers).
 static bool fixSubnet(){
   if(!overlaps(apIP))return true;
@@ -3107,19 +3514,19 @@ static bool fixSubnet(){
 static bool startPortal(bool keepStation){
   if(portal)return true;
   if(!keepStation){stopTunnel();WiFi.setAutoReconnect(false);WiFi.disconnect(false,false);joining=false;hadIP=false;}
-  if(!WiFi.mode(WIFI_AP_STA)){Serial.println("Setup AP+STA mode failed.");return false;}
-  if(!WiFi.softAP(apName.c_str(),nullptr,1,0,2)){Serial.println("Setup AP failed");return false;}
+  if(!WiFi.mode(WIFI_AP_STA)){localLog().println("Setup AP+STA mode failed.");return false;}
+  if(!WiFi.softAP(apName.c_str(),nullptr,1,0,2)){localLog().println("Setup AP failed");return false;}
   apIP=IPAddress(192,168,4,1);
-  if(!apDNS(apIP)){Serial.println("Setup AP DHCP/IP configuration failed.");WiFi.softAPdisconnect(true);return false;}
+  if(!apDNS(apIP)){localLog().println("Setup AP DHCP/IP configuration failed.");WiFi.softAPdisconnect(true);return false;}
   csrf=randomHex(16);portal=true;http.begin();
-  if(!fixSubnet())Serial.println("Setup subnet conflict; NAT disabled.");
+  if(!fixSubnet())localLog().println("Setup subnet conflict; NAT disabled.");
   startDNS();
   logSetup();return true;
 }
 static void closePortal(){
   stopNAT();stopDNS();http.stop();portal=false;csrf="";
   WiFi.softAPdisconnect(true);WiFi.mode(WIFI_STA);
-  Serial.println("Setup hotspot closed.");
+  localLog().println("Setup hotspot closed.");
 }
 static void cancelScan(){
   if(scanning||autoScanning){esp_wifi_scan_stop();WiFi.scanDelete();}
@@ -3134,7 +3541,7 @@ static void beginJoin(){
   WiFi.begin(c.ssid,c.wifi);joining=true;hadIP=false;seenReady=false;saveFailed=false;
   joinAt=millis();lastIPAt=joinAt;lastReadyAt=joinAt;probeCode=0;lastProbe=0;lastNtp=0;
   WiFi.setAutoReconnect(!autoManaged);note="Joining upstream Wi-Fi: "+String(c.ssid);
-  Serial.printf("Joining Wi-Fi: %s (%s)\n",c.ssid,autoManaged?"saved":"manual");
+  localLog().printf("Joining Wi-Fi: %s (%s)\n",c.ssid,autoManaged?"saved":"manual");
 }
 // Nonblocking boot gate. Do not use browser unload events; an associated
 // phone may have backgrounded or closed its captive mini-browser.
@@ -3147,7 +3554,7 @@ static void serviceBootSetup(){
   if(occupied){
     if(!bootHeld){
       bootHeld=true;note="Setup held. Edit settings, use saved networks, or leave setup Wi-Fi.";
-      Serial.println("Boot setup held by a connected station.");
+      localLog().println("Boot setup held by a connected station.");
     }
     bootEmpty=false;
   }else if(bootHeld&&!bootEmpty){bootEmpty=true;bootEmptyAt=now;}
@@ -3215,7 +3622,7 @@ static void startSavedSearch(){
 }
 static void resumeSaved(){
   bootWindow=false;wantResume=false;candidate=false;saveFailed=false;wipe(&pending,sizeof pending);
-  cancelScan();Serial.println("Selecting a saved Wi-Fi network.");
+  cancelScan();localLog().println("Selecting a saved Wi-Fi network.");
   if(portal)closePortal();
   startSavedSearch();
 }
@@ -3304,7 +3711,7 @@ static void probeInternet(){
     }
     probe.stop();
   }
-  lastProbe=millis();Serial.printf("Internet probe HTTP=%d\n",probeCode);
+  lastProbe=millis();localLog().printf("Internet probe HTTP=%d\n",probeCode);
 }
 static bool isAPClient(){return portal&&http.client().localIP()==apIP&&sameSubnet(http.client().remoteIP(),apIP,apMask);}
 static bool isSetupClient(){String h=http.hostHeader();return isAPClient()&&(h==apIP.toString()||h==apIP.toString()+":80");}
@@ -3786,16 +4193,16 @@ static void setupHttp(){
 }
 void setup(){
   Serial.begin(115200);WiFi.persistent(false);WiFi.mode(WIFI_STA);
-  Serial.println("ESP-TTY: p=reopen setup, s=status, k=private TTY key.");
-  if(!prefs.begin("tty-node",false)){Serial.println("NVS unavailable");return;}
+  localLog().println("ESP-TTY: p=reopen setup, s=status, k=private TTY key, b=USB bridge (USB CDC builds).");
+  if(!prefs.begin("tty-node",false)){localLog().println("NVS unavailable");return;}
   restoreRoute();
   size_t stored=prefs.getBytesLength("seed");bool fresh=stored==0;
-  if(stored==32){if(prefs.getBytes("seed",seed,32)!=32){Serial.println("Identity read failed");return;}}
-  else if(stored==0){rng(nullptr,seed,32);if(prefs.putBytes("seed",seed,32)!=32){Serial.println("Identity write failed");return;}}
-  else{Serial.println("Invalid seed; refusing to replace identity");return;}
+  if(stored==32){if(prefs.getBytes("seed",seed,32)!=32){localLog().println("Identity read failed");return;}}
+  else if(stored==0){rng(nullptr,seed,32);if(prefs.putBytes("seed",seed,32)!=32){localLog().println("Identity write failed");return;}}
+  else{localLog().println("Invalid seed; refusing to replace identity");return;}
   bool identityOK=deriveIdentity();wipe(seed,sizeof seed);
-  if(!identityOK){Serial.println("Identity derivation failed");return;}
-  fsOK=LittleFS.begin(fresh);if(!fsOK)Serial.println("LittleFS mount failed; chat writes disabled.");
+  if(!identityOK){localLog().println("Identity derivation failed");return;}
+  fsOK=LittleFS.begin(fresh);if(!fsOK)localLog().println("LittleFS mount failed; chat writes disabled.");
   // A reboot invalidates all old transport sessions. Never reload crypto state.
   if(fsOK){LittleFS.remove("/peers.tmp");LittleFS.remove("/peers.json");File f=LittleFS.open("/peers.json","w");if(f){f.print("[]");f.close();}rosterDirty=true;}
 
@@ -3804,31 +4211,37 @@ void setup(){
     if(startPortal(false)){
       bootWindow=true;bootStarted=millis();
       note="Connect to setup Wi-Fi within 20 seconds to edit the saved configuration.";
-      Serial.println("20-second setup window; saved Wi-Fi will then connect automatically.");
+      localLog().println("20-second setup window; saved Wi-Fi will then connect automatically.");
     }else startSavedSearch(); // AP failure must not strand a previously configured node.
   }else startPortal(false);
 }
 void loop(){
   reapPeers();saveRoster();
   if(!keyHex.length()){delay(1000);return;}
-  if(Serial.available()){
+  if(!usbBridge&&Serial.available()){
     char cmd=Serial.read();
+#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
+    if(cmd=='b'){
+      localLog().println("USB bridge on. Reset to return to the local console.");
+      usbBridge=true;
+    }
+#endif
     if(cmd=='p'){
       // Recover even when software believes an unreachable AP is still running.
       // Keep upstream STA, pending credentials, relay and peer state intact.
       if(portal)closePortal();
       if(startPortal(true)){lastReadyAt=millis();if(bootWindow){bootStarted=lastReadyAt;bootHeld=false;bootEmpty=false;}note="Setup hotspot restarted. Rejoin it and open the printed portal IP.";}
-      else Serial.println("Setup hotspot restart failed; send p to retry.");
+      else localLog().println("Setup hotspot restart failed; send p to retry.");
     }else if(cmd=='s'){
-      Serial.printf("Wi-Fi status=%d STA IP=%s channel=%d\n",(int)WiFi.status(),WiFi.localIP().toString().c_str(),(int)WiFi.channel());
-      Serial.printf("Probe HTTP=%d clock=%s relay=%s config=%s heap=%lu\n",probeCode,time(nullptr)>=1700000000?"valid":"waiting",relayReady?"REGISTERED":tunnel?"connecting":"waiting",candidate?"pending":configured()?"stored":"none",(unsigned long)ESP.getFreeHeap());
-      Serial.printf("Relay detail: %s\n",relayDetail.c_str());
-      Serial.printf("Saved Wi-Fi profiles=%u\n",(unsigned)profiles.count);
-      if(bootWindow)Serial.printf("Boot setup=%s\n",bootHeld?"held":"20-second window");
-      if(portal){Serial.printf("AP clients=%d captive DNS=%s phone routing=%s\n",(int)WiFi.softAPgetStationNum(),dnsOn?"active":"off",natOn?"on":"off");logSetup();}
-      else Serial.println("Setup AP closed; send p to reopen.");
+      localLog().printf("Wi-Fi status=%d STA IP=%s channel=%d\n",(int)WiFi.status(),WiFi.localIP().toString().c_str(),(int)WiFi.channel());
+      localLog().printf("Probe HTTP=%d clock=%s relay=%s config=%s heap=%lu\n",probeCode,time(nullptr)>=1700000000?"valid":"waiting",relayReady?"REGISTERED":tunnel?"connecting":"waiting",candidate?"pending":configured()?"stored":"none",(unsigned long)ESP.getFreeHeap());
+      localLog().printf("Relay detail: %s\n",relayDetail.c_str());
+      localLog().printf("Saved Wi-Fi profiles=%u\n",(unsigned)profiles.count);
+      if(bootWindow)localLog().printf("Boot setup=%s\n",bootHeld?"held":"20-second window");
+      if(portal){localLog().printf("AP clients=%d captive DNS=%s phone routing=%s\n",(int)WiFi.softAPgetStationNum(),dnsOn?"active":"off",natOn?"on":"off");logSetup();}
+      else localLog().println("Setup AP closed; send p to reopen.");
     }else if(cmd=='k'){
-      Serial.print("Private TTY access key: ");Serial.println(keyHex);
+      localLog().print("Private TTY access key: ");localLog().println(keyHex);
     }
   }
   if(portal)http.handleClient();
@@ -3858,7 +4271,7 @@ void loop(){
     if(candidate&&!joining&&configured()&&candidateDeparted()){resumeSaved();delay(2);return;}
     wantVerify=false;wantFinish=false;delay(5);return;
   }
-  if(!hadIP){hadIP=true;joining=true;esp_netif_t *sta=esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");if(sta)esp_netif_set_default_netif(sta);lastIPAt=millis();seenReady=false;lastReadyAt=lastIPAt;probeCode=0;lastProbe=0;lastNtp=0;note="DHCP successful; checking internet and TTY relay.";Serial.printf("Upstream DHCP IP=%s channel=%d\n",WiFi.localIP().toString().c_str(),(int)WiFi.channel());if(portal){fixSubnet();startDNS();logSetup();}}
+  if(!hadIP){hadIP=true;joining=true;esp_netif_t *sta=esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");if(sta)esp_netif_set_default_netif(sta);lastIPAt=millis();seenReady=false;lastReadyAt=lastIPAt;probeCode=0;lastProbe=0;lastNtp=0;note="DHCP successful; checking internet and TTY relay.";localLog().printf("Upstream DHCP IP=%s channel=%d\n",WiFi.localIP().toString().c_str(),(int)WiFi.channel());if(portal){fixSubnet();startDNS();logSetup();}}
   if(!relayReady){
     if(lastNtp==0||millis()-lastNtp>=30000){configTime(0,0,"time.cloudflare.com","pool.ntp.org");lastNtp=millis();}
     if(!saveFailed&&time(nullptr)>=1700000000)serviceTransport();
@@ -3879,7 +4292,7 @@ void loop(){
         cfg=pending;wipe(&pending,sizeof pending);candidate=false;saveFailed=false;autoManaged=true;
         autoCount=autoCursor=0;WiFi.setAutoReconnect(false);
         lastReadyAt=millis();note="TTY ONLINE. Wi-Fi profile saved. Finish or setup closes in 5 minutes.";
-        Serial.printf("Configuration saved; %u Wi-Fi profiles.\n",(unsigned)profiles.count);
+        localLog().printf("Configuration saved; %u Wi-Fi profiles.\n",(unsigned)profiles.count);
       }
       else {saveFailed=true;note="Relay reachable but configuration could not be saved. Retry provisioning; hotspot stays open.";stopTunnel();}
     }
