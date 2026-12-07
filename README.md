@@ -88,14 +88,14 @@ The diagrams above describe the legacy TTY/Quick Tunnel route. Firmware v22 can 
 
 ## Firmware and interpreter
 
-The current sketch is **firmware v22**, stored as [`node.ino`](node.ino). It retains saved Wi-Fi profiles, node identity, and chat history while adding native broker routes and automatic provider failover.
+Both sketches use the v22 transport, captive terminal, GPIO console, and persisted Wi-Fi profiles and relay identity.
 
-For Arduino, place the sketch in a folder with the same basename:
+| Sketch | Board | When to use it |
+|---|---|---|
+| [`node.ino`](node.ino) | XIAO ESP32-C6 or another supported ESP32 board | TTY, GPIO, and the board's serial bridge |
+| [`peripheral.ino`](peripheral.ino) | XIAO ESP32-S3 or ESP32-S3 with a native USB data port | TTY and GPIO plus USB serial, keyboard and mouse, mass storage, and USB audio |
 
-```text
-node/
-└── node.ino
-```
+Put each sketch in its own matching Arduino folder, such as `node/node.ino` or `peripheral/peripheral.ino`. Each file contains the full firmware and can be uploaded on its own.
 
 ### ESP32 firmware (.ino)
 
@@ -181,6 +181,46 @@ Plug the ESP into the computer that will use it as a USB serial device. On firmw
 
 The connected computer sees a real serial device such as `/dev/ttyACM0`, `/dev/cu.*`, or `COM*`. When that computer runs TTY in a Web Serial browser, the existing pane USB picker can attach the ESP serial port to a Quick Tunnel host as a PTY. The XIAO ESP32-C6's built-in USB controller provides serial and JTAG. Other USB device classes need hardware with the relevant USB capability. [TTY Web Serial bridge](https://github.com/robit-man/tty#serial-device-passthrough) · [ESP32-C6 USB controller](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c6/api-guides/usb-serial-jtag-console.html)
 
+### ESP32-S3 USB peripheral profiles
+
+For `peripheral.ino`, select the matching ESP32-S3 board, **USB Mode → USB-OTG (TinyUSB)**, and **USB CDC On Boot → Disabled**. Use Arduino-ESP32 3.3.12 or later with USB audio enabled, a partition scheme with LittleFS, and a data cable connected to the board's native USB connector. GPIO19 and GPIO20 carry USB and are reserved. On boards with separate USB and UART connectors, use the native USB connector for the selected peripheral. If the board stops appearing as a serial port, hold BOOT while resetting to enter the ROM downloader.
+
+Connect to the board by relay key with the usual room password, if configured. The terminal command `usb status` shows the profile and whether a USB host has configured it. `usb mode PROFILE` saves the profile and reboots so the host can enumerate it. Reconnect using the same TTY key.
+
+| Profile | What the attached computer sees | Remote controls |
+|---|---|---|
+| `serial` (default) | USB CDC serial port | Send `b` from the attached computer to enable the existing `gpio usb` bridge. Reset to return to the local console. |
+| `hid` | Keyboard and relative mouse | `usb key USAGE [MODIFIERS]`, `usb mouse X Y [WHEEL [BUTTONS]]`, `usb release` |
+| `drive` | Read/write 512 KiB FAT12 drive | Eject at the USB host before switching profiles. Import or export its image while another profile is active. |
+| `audio` | USB microphone and speaker | Receive the attached computer's speaker output, send PCM to its microphone, or do both. |
+| `off` | No application USB peripheral | TTY and GPIO remain available. |
+
+Keyboard arguments are USB HID usage codes and a modifier bitmask. A key command sends one press and release. The mouse button mask uses 1 for left, 2 for right, and 4 for middle. Input is directed to the computer attached to the ESP32-S3. The firmware releases held buttons on disconnect or after 1.5 seconds without HID activity. On the setup hotspot, USB control requires a room password. If Wi-Fi is unavailable, send the single byte `u` over UART0 at 115200 baud to restore the serial profile. Eject a mounted drive first.
+
+The profile is stored in NVS. The drive image has its own LittleFS file, separate from node settings and history. Replacing it stages a full image before switching to the new copy, so allow space for two images. Download first if you want a backup of the current drive contents.
+
+For transfers, use Node.js 22 or later and a TTY checkout with its dependencies installed. Set `TTY_REPO` if that checkout is outside the directory containing `esp-tty`. Put the relay key in a local file and set `ESP_TTY_KEY_FILE` to its path. For a protected room, also set `ESP_TTY_PASSWORD_FILE`. `ESP_TTY_ROUTES_FILE` can select the same provider registry used to build the firmware.
+
+```sh
+node esp-peripheral.mjs status
+node esp-peripheral.mjs mode hid
+node esp-peripheral.mjs key 4
+node esp-peripheral.mjs mouse 12 -5
+# Switch away from drive mode before transferring an image.
+node esp-peripheral.mjs disk-read tty-drive.img
+node esp-peripheral.mjs disk-write tty-drive.img
+# Switch to audio mode before streaming.
+node esp-peripheral.mjs audio capture > speaker.pcm
+node esp-peripheral.mjs audio play < microphone.pcm
+node esp-peripheral.mjs audio duplex < microphone.pcm > speaker.pcm
+```
+
+Audio uses raw 16 kHz, signed 16-bit little-endian mono PCM. Select the ESP-TTY audio device in the attached computer's sound settings. One remote client can stream at a time. The buffers are bounded and audio quality depends on the throughput and latency of the selected provider.
+
+For a structured client, use the usual authenticated GPIO session with `op:"peripheral"` and `action:"status"`, `"mode"`, `"key"`, `"mouse"`, or `"release"`. Mode selection takes `mode`. Key takes `usage` and optional `modifiers`. Mouse takes `x`, `y`, and optional `wheel` and `buttons`. The `esp-peripheral.mjs` client implements the sector transfer and binary audio commands over the same session.
+
+When changing the common firmware or portal, regenerate the standalone S3 sketch with `python3 build_peripheral.py`. For a custom provider registry, use `python3 configure.py registry.json /tmp/tty-peripheral --peripheral`.
+
 ### Structured GPIO API and MCP
 
 Use a Noise control frame with JSON `{"type":"hello","v":1,"user":"gpio-agent","gpio":1}`. A GPIO client receives `gpio-ready` after room authentication. For a protected room, the node first sends `gpio-auth`; submit the room password as an encrypted terminal data frame ending in CR, then wait for `gpio-ready`. Use `ping` for idle keepalive and start a new session after a disconnect.
@@ -215,7 +255,7 @@ Use TTY's local stdio MCP server for direct structured access from an agent. It 
 | WiFi, AsyncUDP, Preferences, LittleFS, mbedTLS, ESP-IDF APIs | Bundled with the ESP32 core; do not install desktop equivalents |
 
 1. Put the sketch in a directory with the same basename as its `.ino` file.
-2. Select **XIAO_ESP32C6** (or the matching ESP32-C6 board) and the correct serial port. The stock sketch fits the XIAO's default dual-app partition table with Arduino-ESP32 3.3.13.
+2. For `node.ino`, select **XIAO_ESP32C6** (or the matching board) and its serial port. The stock sketch fits the XIAO's default dual-app partition table with Arduino-ESP32 3.3.13. For `peripheral.ino`, use the [ESP32-S3 USB settings](#esp32-s3-usb-peripheral-profiles) above.
 3. Compile and upload. Check the reported app size when adding optional transport families. If a custom build needs a larger app partition, back up NVS and LittleFS before changing the layout. Some Arduino partition tables label the filesystem partition `spiffs` even when used with LittleFS.
 4. Open the serial monitor at **115200 baud** for diagnostics.
 5. Open the TTY frontend configured for a provider the node uses after the node is registered.

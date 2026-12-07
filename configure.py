@@ -209,6 +209,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("registry", type=Path)
     cli.add_argument("sketch_directory", type=Path)
+    cli.add_argument("--peripheral", action="store_true", help="use the ESP32-S3 native USB sketch")
     trust = cli.add_mutually_exclusive_group()
     trust.add_argument("--ca-bundle", type=Path, help="use a custom ESP-IDF 5.5 x509_crt_bundle")
     trust.add_argument("--sdk-ca-bundle", action="store_true", help="use the SDK's full CA bundle")
@@ -216,9 +217,9 @@ def main():
     args = cli.parse_args()
     try:
         config = json.loads(args.registry.read_text(encoding="utf-8"))
-        source = Path(__file__).with_name("node.ino")
+        source = Path(__file__).with_name("peripheral.ino" if args.peripheral else "node.ino")
         output = args.sketch_directory / (args.sketch_directory.name + ".ino")
-        if output.resolve() == source.resolve():
+        if output.resolve() in {source.with_name(name).resolve() for name in ("node.ino", "peripheral.ino")}:
             raise ValueError("Choose a separate directory for the configured sketch")
         ca_bundle = args.ca_bundle.read_bytes() if args.ca_bundle else None
         if args.filesystem_assets and args.sdk_ca_bundle:
