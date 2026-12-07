@@ -1361,7 +1361,8 @@ struct Peer {
   uint8_t rx[32], tx[32], stage, failures;
   uint32_t ri, ti, last, lastPost, received, joined;
   uint32_t gpioNext, gpioViewHash;
-  uint16_t used, gpioInterval; uint8_t escape;
+  uint16_t used, cursor, draftCursor, viewStart, cols, gpioInterval;
+  uint8_t escape, escapeArg;
   bool cr, overflow, gpioClient, pinmapView;
 };
 struct Record { uint32_t checksum; uint16_t len; char text[250]; };
@@ -2147,7 +2148,7 @@ static void gpioReply(Peer &p,JsonObjectConst req){
   const char *error=p.stage!=4?"Room authentication required":
     req["v"]!=1||!req["id"].is<uint32_t>()||!req["id"].as<uint32_t>()?"Invalid GPIO request":gpioCommand(req,out);
   out["ok"]=!error;if(error)out["error"]=error;
-  char response[FRAME];size_t size=serializeJson(d,response,sizeof response);
+  static char response[FRAME];size_t size=serializeJson(d,response,sizeof response);
   if(!d.overflowed()&&size<sizeof response)control(p,response);
   else control(p,"{\"type\":\"error\",\"code\":\"gpio-response\"}");
 }
@@ -2171,13 +2172,13 @@ static void gpioRender(Peer &p,bool live,bool map){
     char line[100];snprintf(line,sizeof line,"%s (%s)\r\nGPIO map unavailable for this Arduino board selection.\r\n",ARDUINO_BOARD,ESP.getChipModel());
     output(p,line);return;
   }
-  char screen[gpioCount*60+100];
+  static char screen[gpioCount*60+100];
   size_t len=0;
   if(live)len=snprintf(screen,sizeof screen,"\x1b[H\x1b[2J%s live  |  q or Ctrl-C to close\r\n",map?"Pinmap":"GPIO");
   if(map){
     len+=snprintf(screen+len,sizeof screen-len,"%s (%s)\r\n",ARDUINO_BOARD,ESP.getChipModel());
     if(gpioXiao){
-      len+=snprintf(screen+len,sizeof screen-len,"                          +---USB-C---+\r\n");
+      len+=snprintf(screen+len,sizeof screen-len,"                           +---USB-C---+\r\n");
       const char *const power[]={"5V","GND","3V3"};
       for(unsigned row=0;row<7;row++){
         char left[38],right[38];
@@ -2186,7 +2187,7 @@ static void gpioRender(Peer &p,bool live,bool map){
         else gpioMapCell(13-row,right,sizeof right,live);
         len+=snprintf(screen+len,sizeof screen-len,"%25s o|           |o %s\r\n",left,right);
       }
-      len+=snprintf(screen+len,sizeof screen-len,"                          +-----------+\r\n");
+      len+=snprintf(screen+len,sizeof screen-len,"                           +-----------+\r\n");
       if(gpioCount>11){
         char led[38];gpioMapCell(11,led,sizeof led,live);
         len+=snprintf(screen+len,sizeof screen-len,"  %s\r\n",led);
@@ -2308,11 +2309,38 @@ static void replayFile(Peer &p,const char *path,size_t from){
 }
 static void history(Peer &p){if(!fsOK){output(p,"[history unavailable]\r\n");return;}size_t a=countRecords(OLD),b=countRecords(LOG);if(b<REPLAY&&a)replayFile(p,OLD,a>REPLAY-b?a-(REPLAY-b):0);if(p.id[0]&&b)replayFile(p,LOG,b>REPLAY?b-REPLAY:0);}
 static void enterRoom(Peer &p){
-  p.stage=4;p.joined=(uint32_t)time(nullptr);rosterDirty=true;p.used=0;p.overflow=false;
+  p.stage=4;p.joined=(uint32_t)time(nullptr);rosterDirty=true;p.used=0;p.cursor=0;p.overflow=false;
   if(p.gpioClient){control(p,"{\"type\":\"gpio-ready\",\"v\":1}");return;}
   output(p,"\x1b[?25h\x1b[?1049l\r\nESP-TTY   help · gpio watch · /history\r\n> ");
 }
-static void redraw(Peer &p){if(!output(p,"> "))return;if(p.used){p.line[p.used]=0;output(p,p.line);}}
+// Terminal rendering runs serially on the loop task. Keep its formatting
+// buffer off the stack while WebSocket, Noise and GPIO handlers are nested.
+static char inputScreen[LINE+40];
+static void redraw(Peer &p){
+  const unsigned width=(p.cols?p.cols:80)-1;
+  const unsigned prefix=min(2u,width);
+  const unsigned available=width-prefix;
+  const bool markers=available>2&&p.used>available;
+  const unsigned capacity=available-(markers?2:0);
+  const unsigned latest=p.used>capacity?p.used-capacity:0;
+  unsigned start=min((unsigned)p.viewStart,latest);
+  if(p.cursor<start)start=p.cursor;
+  if(p.cursor>start+capacity)start=p.cursor-capacity;
+  p.viewStart=start;
+  const unsigned visible=min(capacity,(unsigned)p.used-start);
+  const unsigned caret=prefix+(markers?1:0)+p.cursor-start;
+  const char *left=markers?(start?"<":" "):"";
+  const char *right=markers?(start+visible<p.used?">":" "):"";
+  int len=snprintf(inputScreen,sizeof inputScreen,"\r\x1b[2K%.*s%s%.*s%s\r",
+    (int)prefix,"> ",left,(int)visible,p.line+start,right);
+  if(caret)snprintf(inputScreen+len,sizeof inputScreen-len,"\x1b[%uC",caret);
+  output(p,inputScreen);
+}
+static bool finishInput(Peer &p,const char *suffix){
+  snprintf(inputScreen,sizeof inputScreen,"\r\x1b[2K> %.*s%s\r\n",p.used,p.line,suffix);
+  p.cursor=p.viewStart=0;
+  return output(p,inputScreen);
+}
 static void rememberCommand(Peer &p){
   if(p.commandCount&&!strcmp(p.commands[p.commandCount-1],p.line))return;
   char *copy=strdup(p.line);
@@ -2325,29 +2353,46 @@ static void rememberCommand(Peer &p){
 static void commandArrow(Peer &p,bool up){
   if(p.stage!=4||p.gpioClient||(up?p.commandIndex==0:p.commandIndex==p.commandCount))return;
   if(p.commandIndex==p.commandCount){
-    p.line[p.used]=0;memcpy(p.draft,p.line,p.used+1);
+    p.draftCursor=p.cursor;p.line[p.used]=0;memcpy(p.draft,p.line,p.used+1);
   }
   if(up)p.commandIndex--;else p.commandIndex++;
   const char *line=p.commandIndex==p.commandCount?p.draft:p.commands[p.commandIndex];
   p.used=strlen(line);memcpy(p.line,line,p.used+1);p.overflow=false;
-  if(output(p,"\r\x1b[2K"))redraw(p);
+  p.cursor=p.commandIndex==p.commandCount?p.draftCursor:p.used;
+  redraw(p);
+}
+static void editErase(Peer &p,bool backwards){
+  if(backwards?!p.cursor:p.cursor==p.used)return;
+  if(backwards)p.cursor--;
+  memmove(p.line+p.cursor,p.line+p.cursor+1,p.used-p.cursor-1);
+  p.used--;
+  p.line[p.used]=0;
+  if(p.stage==4)redraw(p);
+}
+static void editCursor(Peer &p,uint8_t key){
+  if(key=='C'&&p.cursor<p.used)p.cursor++;
+  else if(key=='D'&&p.cursor)p.cursor--;
+  else if(key=='H')p.cursor=0;
+  else if(key=='F')p.cursor=p.used;
+  else return;
+  if(p.stage==4)redraw(p);
 }
 static void submit(Peer &p){
   p.line[p.used]=0;
   if(p.stage==3){
     if(!p.gpioClient&&!output(p,"\r\n"))return;
-    if(authUsed&&millis()-authAt<1500){wipe(p.line,sizeof p.line);p.used=0;p.overflow=false;
+    if(authUsed&&millis()-authAt<1500){wipe(p.line,sizeof p.line);p.used=p.cursor=0;p.overflow=false;
       if(p.gpioClient)control(p,"{\"type\":\"gpio-auth\",\"error\":\"Try again shortly\"}");
       else output(p,"Try again shortly. Password: ");return;
     }
-    authAt=millis();authUsed=true;uint8_t v[32]{};bool ok=!p.overflow&&passwordKey(p.line,cfg.salt,v)&&equal(v,cfg.verifier,32);wipe(v,32);wipe(p.line,sizeof p.line);p.used=0;p.overflow=false;
+    authAt=millis();authUsed=true;uint8_t v[32]{};bool ok=!p.overflow&&passwordKey(p.line,cfg.salt,v)&&equal(v,cfg.verifier,32);wipe(v,32);wipe(p.line,sizeof p.line);p.used=p.cursor=0;p.overflow=false;
     if(ok){enterRoom(p);return;}
     if(p.gpioClient){control(p,"{\"type\":\"gpio-auth\",\"error\":\"Incorrect room password\"}");drop(p);return;}
     if(++p.failures>=3){output(p,"Access denied.\r\n");drop(p);return;}output(p,"Incorrect. Password: ");return;
   }
   if(p.stage!=4||p.gpioClient)return;
   p.commandIndex=p.commandCount;p.draft[0]=0;
-  if(!output(p,"\r\n"))return;
+  if(!finishInput(p,""))return;
   if(p.overflow){p.used=0;p.overflow=false;output(p,"[line too long]\r\n> ");return;}
   if(!p.used){output(p,"> ");return;}
   if(!strcmp(p.line,"/quit")){drop(p);return;}
@@ -2356,7 +2401,7 @@ static void submit(Peer &p){
     rememberCommand(p);p.used=0;
     if(!output(p,
       "clear   /who   /history   /quit   Type any other text to chat.\r\n"
-      "pinmap [--live]        Up/Down recalls commands\r\n"
+      "pinmap [--live]        Left/Right edits, Up/Down recalls\r\n"
       "gpio list | watch [ms] | read PIN | reset\r\n"
       "gpio mode PIN off|in|pullup|pulldown|out|open-drain|analog|pwm [LEVEL]\r\n"
       "gpio osc PIN square|sine|triangle|saw HZ [LEVEL]\r\n"
@@ -2401,23 +2446,32 @@ static void terminalBytes(Peer &p,const uint8_t *data,size_t n){
     if(p.escape>=2){
       if(c>=0x40&&c<=0x7e){
         if(p.escape==2&&(c=='A'||c=='B'))commandArrow(p,c=='A');
+        else if(p.escape==2)editCursor(p,c);
+        else if(c=='~'&&p.escapeArg=='3')editErase(p,false);
         p.escape=0;
-      }else p.escape=3;
+      }else{p.escapeArg=p.escape==2?c:0;p.escape=3;}
       continue;
     }
     if(c==27){p.escape=1;continue;}
     if(c=='\r'||c=='\n'){submit(p);continue;}
-    if(c==3){p.used=0;p.overflow=false;wipe(p.line,sizeof p.line);output(p,p.stage==3?"\r\nPassword: ":"^C\r\n> ");continue;}
+    if(c==3){
+      if(p.stage==4&&!finishInput(p,"^C"))return;
+      p.used=p.cursor=p.viewStart=0;p.overflow=false;p.commandIndex=p.commandCount;
+      wipe(p.line,sizeof p.line);output(p,p.stage==3?"\r\nPassword: ":"> ");continue;
+    }
     if(c==12&&p.stage==4){if(output(p,"\x1b[2J\x1b[H"))redraw(p);continue;}
-    if(c==8||c==127){if(p.used){p.line[--p.used]=0;if(p.stage==4)output(p,"\b \b");}continue;}
+    if(c==8||c==127){editErase(p,true);continue;}
     // ASCII only; discard terminal escape sequences and other controls.
     if(c<32||c>126)continue;
-    unsigned start=p.used;
-    do{
-      if(p.used>=LINE)p.overflow=true;else p.line[p.used++]=(char)data[i];
-    }while(i+1<n&&data[i+1]>=32&&data[i+1]<=126&&++i);
-    if(p.stage==4&&p.used>start){
-      p.line[p.used]=0;if(!output(p,p.line+start))return;
+    size_t start=i;
+    while(i+1<n&&data[i+1]>=32&&data[i+1]<=126)i++;
+    size_t count=min(i-start+1,(size_t)LINE-p.used);
+    if(count<i-start+1)p.overflow=true;
+    if(count){
+      memmove(p.line+p.cursor+count,p.line+p.cursor,p.used-p.cursor);
+      memcpy(p.line+p.cursor,data+start,count);
+      p.cursor+=count;p.used+=count;p.line[p.used]=0;
+      if(p.stage==4)redraw(p);
     }
   }
 }
@@ -2426,6 +2480,7 @@ static void handleControl(Peer &p,const char *data,size_t n){
   if(p.stage==2){if(strcmp(type,"hello")||(d["v"]|0)!=1){control(p,"{\"type\":\"error\",\"code\":\"expired\",\"message\":\"Open a new chat connection\"}");drop(p);return;}
     const char *u=d["user"]|"guest";size_t k=0;for(;*u&&k<24;u++){char c=*u;if((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='-')p.name[k++]=c;}if(!k)strcpy(p.name,"guest");
     // No resume or SSH host key advertised: this is an ephemeral chat attachment.
+    p.cols=max(2,min(1000,d["cols"]|80));
     p.gpioClient=d["gpio"]==1;
     if(!control(p,"{\"type\":\"ready\",\"v\":1}"))return;
     if(cfg.locked){
@@ -2436,7 +2491,14 @@ static void handleControl(Peer &p,const char *data,size_t n){
   }
   if(!strcmp(type,"bye")){drop(p);return;}
   if(!strcmp(type,"ping")){char reply[64];snprintf(reply,sizeof reply,"{\"type\":\"pong\",\"in\":%lu}",(unsigned long)p.received);control(p,reply);return;}
-  if(!strcmp(type,"resize"))return;
+  if(!strcmp(type,"resize")){
+    unsigned cols=max(2,min(1000,d["cols"]|(int)p.cols));
+    if(cols!=p.cols){
+      p.cols=cols;
+      if(p.stage==4&&!p.gpioInterval&&!p.gpioClient)redraw(p);
+    }
+    return;
+  }
   if(!strcmp(type,"gpio")){gpioReply(p,d.as<JsonObjectConst>());return;}
   // Explicitly reject unsupported desktop/file/session operations.
   control(p,"{\"type\":\"error\",\"code\":\"unsupported\",\"message\":\"ESP-TTY supports chat and GPIO\"}");drop(p);

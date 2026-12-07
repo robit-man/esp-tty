@@ -128,7 +128,7 @@ The stock sketch embeds the 43 common roots generated from the ESP-IDF v5.5.1 ce
 
 ## GPIO console
 
-Connect in TTY with the node's existing relay key. Use `clear` to clear the terminal, `help` for commands and the board map, and `/history` to display saved chat. Up and Down recall the last eight console commands in the current connection. Text outside the commands is sent to chat. GPIO commands and their replies stay in your session.
+Connect in TTY with the node's existing relay key. Use `clear` to clear the terminal, `help` for commands and the board map, and `/history` to display saved chat. Left and Right move within the input line, and Up and Down recall the last eight commands in the current connection. Long drafts scroll horizontally as you edit them. Text outside the commands is sent to chat. GPIO commands and their replies stay in your session.
 
 | Command | Action |
 | --- | --- |
@@ -642,7 +642,7 @@ Serial commands at 115200 baud:
 
 **Validation status.** A physical v22 build joined its saved Wi-Fi and preserved its key. Chromium completed a Noise handshake and ran `/who` over NATS, STOMP, and an independent HTTPS mailbox with Pointblank DNS blocked. The HTTPS case used a compact CA bundle. The board rejected a trusted chain with a mismatched name and a certificate from an untrusted issuer, then connected to the approved HTTPS provider. Wi-Fi roaming, peer capacity, and physical tests for the remaining carriers are pending.
 
-With Arduino-ESP32 3.3.13, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,293,197 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The flashed board kept its relay key and registered directly with the managed NATS endpoint. The live Chromium and stdio MCP tests verified LEDC duty readback, changing hardware duty for a shaped waveform, saved waveform and frequency, pin maps, and command recall. The five Dev Module targets and XIAO C3 and S3 also compile on Arduino-ESP32 3.3.12. The physical tests used the XIAO C6.
+With Arduino-ESP32 3.3.13, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,293,865 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The flashed board kept its relay key and registered directly with the managed NATS endpoint. The live Chromium and stdio MCP tests verified LEDC duty readback, changing hardware duty for a shaped waveform, saved waveform and frequency, pin maps, command recall, and cursor editing. The five Dev Module targets and XIAO C3 and S3 also compile on Arduino-ESP32 3.3.12. The physical tests used the XIAO C6.
 
 A generated registry enabling every native route family used **1,304,554 bytes** with the SDK CA bundle and **1,236,098 bytes** with a 528-byte test bundle containing two roots. Both builds use the same stock partition table. HTTPS polling uses the mailbox's length-delimited binary protocol over a verified TLS connection. It bounds header and response sizes and keeps a connection open when the mailbox allows it.
 
