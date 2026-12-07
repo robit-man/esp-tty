@@ -169,13 +169,13 @@ Use TTY's local stdio MCP server for direct structured access from an agent. It 
 | Dependency | Installation |
 |---|---|
 | Arduino IDE | Install from [Arduino](https://www.arduino.cc/en/software) |
-| ESP32 by Espressif Systems | Boards Manager; Arduino-ESP32 3.3.x (the development context used 3.3.12) |
+| ESP32 by Espressif Systems | Boards Manager; Arduino-ESP32 3.3.13 or later recommended for the ECDHE-RSA retry |
 | WebSockets by Markus Sattler | Library Manager; use a current compatible 2.7.x release with ESP32 certificate-bundle support; provides `WebSocketsClient.h` |
 | ArduinoJson | Library Manager, 7.x |
 | WiFi, AsyncUDP, Preferences, LittleFS, mbedTLS, ESP-IDF APIs | Bundled with the ESP32 core; do not install desktop equivalents |
 
 1. Put the sketch in a directory with the same basename as its `.ino` file.
-2. Select **XIAO_ESP32C6** (or the matching ESP32-C6 board) and the correct serial port. The stock sketch fits the XIAO's default dual-app partition table with Arduino-ESP32 3.3.12.
+2. Select **XIAO_ESP32C6** (or the matching ESP32-C6 board) and the correct serial port. The stock sketch fits the XIAO's default dual-app partition table with Arduino-ESP32 3.3.13.
 3. Compile and upload. Check the reported app size when adding optional transport families. If a custom build needs a larger app partition, back up NVS and LittleFS before changing the layout. Some Arduino partition tables label the filesystem partition `spiffs` even when used with LittleFS.
 4. Open the serial monitor at **115200 baud** for diagnostics.
 5. Open the TTY frontend configured for a provider the node uses after the node is registered.
@@ -620,6 +620,7 @@ Thirty-two slots are a compile-time upper bound, not a benchmark or guaranteed s
 | New Wi-Fi not saved | Connect must register with the relay before commit; alternatively use Save Wi-Fi for later in idle setup |
 | Setup stays open at boot | Disconnect devices that automatically join the setup AP, or select Use saved networks |
 | TCP/TLS error -9984 | mbedTLS certificate verification failure; check installed core/library, certificate bundle, hostname and clock; do not disable verification |
+| TCP/TLS error -19584 or -19968 | Mbed TLS rejected an elliptic-curve key or signature. With Arduino-ESP32 3.3.13 and later, the node retries the same WebSocket endpoint using ECDHE-RSA with AES-GCM. The certificate chain and hostname still have to verify. The node continues to the next configured provider if the retry fails. |
 | Lookup succeeds but WebSocket fails | Directory mapping may be stale; check exact node registration, admission, Origin policy and reverse-proxy upgrade support |
 | Noise handshake fails | Wrong key, incompatible handshake implementation or incorrect relay binary forwarding |
 | Connected, but asks for password | Expected for a protected room |
@@ -634,7 +635,7 @@ Serial commands at 115200 baud:
 
 **Validation status.** A physical v22 build joined its saved Wi-Fi and preserved its key. Chromium completed a Noise handshake and ran `/who` over NATS, STOMP, and an independent HTTPS mailbox with Pointblank DNS blocked. The HTTPS case used a compact CA bundle. The board rejected a trusted chain with a mismatched name and a certificate from an untrusted issuer, then connected to the approved HTTPS provider. Wi-Fi roaming, peer capacity, and physical tests for the remaining carriers are pending.
 
-With Arduino-ESP32 3.3.12, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock GPIO sketch uses **1,269,336 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. A physical board connected through a certificate-verified test endpoint on the managed NATS backend. The live TTY page cleared the console and displayed a live LED change made through the stdio MCP server. The hardware test also verified ADC readings, reserved-pin rejection, labels, and profile save and recall. A boot check confirmed that the saved profile restored the LED mode, level, and label after reflash. Direct public TLS negotiation was intermittent on the test board. The compressed setup page lives in program flash and expands on a setup request.
+With Arduino-ESP32 3.3.13, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock GPIO sketch uses **1,275,831 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The physical board kept its relay key and registered directly with the managed NATS endpoint after retrying via ECDHE-RSA. Chromium connected from the live TTY page and displayed GPIO changes made through the stdio MCP server. The hardware tests also verified ADC readings, reserved-pin rejection, labels, and profile save and recall. A boot check confirmed that the saved profile restored the LED mode, level, and label after reflash. The compressed setup page lives in program flash and expands on a setup request.
 
 A generated registry enabling every native route family used **1,304,554 bytes** with the SDK CA bundle and **1,236,098 bytes** with a 528-byte test bundle containing two roots. Both builds use the same stock partition table. HTTPS polling uses the mailbox's length-delimited binary protocol over a verified TLS connection. It bounds header and response sizes and keeps a connection open when the mailbox allows it.
 

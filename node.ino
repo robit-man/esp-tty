@@ -48,6 +48,7 @@
 #include <mbedtls/gcm.h>
 #include <mbedtls/ecdh.h>
 #include <mbedtls/ecp.h>
+#include <mbedtls/ssl_ciphersuites.h>
 #include <mbedtls/bignum.h>
 #include <mbedtls/base64.h>
 #include <mbedtls/pkcs5.h>
@@ -1599,6 +1600,23 @@ public:
     if(_lastConnectionFail!=before && _client.status==WSC_NOT_CONNECTED && _client.ssl){
       char error[96]{};
       int code=_client.ssl->lastError(error,sizeof(error));
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3,3,13)
+      // A broker can offer both ECDSA and RSA certificates. Retry the same
+      // TLS endpoint with ECDHE-RSA after an EC verification failure.
+      if(_CA_bundle&&(code==MBEDTLS_ERR_ECP_INVALID_KEY||code==MBEDTLS_ERR_ECP_VERIFY_FAILED)){
+        static const int rsaSuites[]={MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+          MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,0};
+        _client.ssl->setCiphers(rsaSuites);
+        _client.ssl->setHandshakeTimeout(5);
+        if(_client.ssl->connect(_host.c_str(),_port,WEBSOCKETS_TCP_TIMEOUT)){
+          relayDiagnostic("TLS connected using ECDHE-RSA");
+          _lastConnectionFail=0;
+          connectedCb();
+          return;
+        }
+        _lastConnectionFail=millis();
+      }
+#endif
       if(code==-0x2700)relayDiagnostic("TLS certificate verification failed (-9984); check UTC and network interception");
       else if(code)relayDiagnostic("TCP/TLS error "+String(code)+" (check serial)");
       else relayDiagnostic("TCP/TLS connection failed (DNS, firewall or timeout)");
