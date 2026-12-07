@@ -222,11 +222,11 @@ Use TTY's local stdio MCP server for direct structured access from an agent. It 
 
 ### First boot
 
-1. The node creates or loads its identity and starts a password-protected hotspot named `TTY-NODE-<device ID>`. Its stable setup password is printed on the USB serial console at 115200 baud. Send `s` for status or `p` to reopen the hotspot.
-2. Join that Wi-Fi from a phone or computer. Open the captive portal or browse to `http://192.168.4.1/`. If upgrading from the open hotspot, forget the old Wi-Fi entry before joining.
+1. The node creates or loads its identity and starts an open hotspot named `TTY-NODE-<device ID>`. Send `s` on the USB serial console at 115200 baud for status, or `p` to reopen the hotspot.
+2. Join that Wi-Fi from a phone or computer. Open the captive portal or browse to `http://192.168.4.1/`. If your device saved a password for this hotspot from an earlier build, forget that Wi-Fi entry before joining.
 3. Start using the local terminal immediately. The top-left arrow opens the live pin drawer. Open **Device settings** for the relay key, text size, and connection details.
 4. To connect the board to an upstream network, open **Wi-Fi setup**, scan or enter an SSID, and enter that network's password if required.
-5. Choose an open chat room or a password-protected chat room; the latter requires an 8–64 printable ASCII character password.
+5. The default room opens directly. To require a password, select **Password protected** and set one using 8–64 printable ASCII characters.
 6. Select **Connect**. The ESP associates with Wi-Fi, obtains an IP, checks Internet reachability, synchronizes time and registers its outbound TLS WebSocket. Only then is the new Wi-Fi profile and global room configuration committed.
 7. Once relay registration is acknowledged and configuration is saved, select **Finish**, or allow the setup AP to close automatically after five minutes of successful registration.
 8. Return to your usual network, open [TTY](https://robit-man.github.io/tty/), and enter the key and optional nickname. If the room is protected, enter its password at the terminal prompt.
@@ -235,7 +235,7 @@ The captive portal serves the complete local interface from the node. The termin
 
 ### Every subsequent boot
 
-A configured node opens its protected setup hotspot for 20 seconds before attempting saved Wi-Fi. A phone or computer joining the hotspot during that period holds setup mode. Use the local terminal while that device stays associated.
+A configured node opens its setup hotspot for 20 seconds before attempting saved Wi-Fi. A phone or computer joining the hotspot during that period holds setup mode. Use the local terminal while that device stays associated.
 
 - No station joins: automatically select a saved network after 20 seconds.
 - At least one station joins: hold setup until everyone leaves, the operator submits a configuration, or selects **Use saved networks**.
@@ -246,7 +246,7 @@ A configured node opens its protected setup hotspot for 20 seconds before attemp
 
 ```mermaid
 flowchart TD
-    Power["Power on"] --> AP["Start secured setup hotspot"]
+    Power["Power on"] --> AP["Start setup hotspot"]
     AP --> Saved{"Saved profiles?"}
     Saved -->|No| Setup["Configure first Wi-Fi"]
     Saved -->|Yes| Window["20-second setup window"]
@@ -645,7 +645,7 @@ Thirty-two slots are a compile-time upper bound, not a benchmark or guaranteed s
 - The ESP decrypts messages to implement the room. Other admitted users receive messages from the ESP; this is not peer-to-peer sender-only encryption or a zero-knowledge server.
 - The relay can observe connection timing, routing information, frame sizes and admission credentials, and can deny or interrupt service.
 - The firmware validates the relay's TLS certificate using the ESP certificate bundle; a valid system clock is needed.
-- The setup hotspot uses a separate device-specific password delivered over USB serial. The portal serves HTTP on that hotspot and grants provisioning access to devices that join it. Keep the hotspot password private. The terminal also enforces the room password when enabled.
+- The default setup hotspot is open. Devices that join it can access the HTTP portal, including provisioning. Use it in a trusted location. The terminal prompts for a room password when one is configured.
 - Chat history and persisted Wi-Fi settings are not application-level encrypted at rest. Use suitable ESP flash encryption, secure boot and device protections if your deployment requires them.
 - The implementation is not formally audited and has no per-user account system, key revocation, guaranteed service availability or delivery guarantee for arbitrary network failures.
 
@@ -671,12 +671,12 @@ Thirty-two slots are a compile-time upper bound, not a benchmark or guaranteed s
 Serial commands at 115200 baud:
 
 - `s` — print status.
-- `p` — reopen the protected setup hotspot and print its Wi-Fi credentials.
+- `p` — reopen the setup hotspot and print its name and local URL.
 - `k` — print the private connection key; avoid exposing the output publicly.
 
 **Validation status.** A physical v22 build joined its saved Wi-Fi and preserved its key. Chromium completed a Noise handshake and ran `/who` over NATS, STOMP, and an independent HTTPS mailbox with Pointblank DNS blocked. The HTTPS case used a compact CA bundle. The board rejected a trusted chain with a mismatched name and a certificate from an untrusted issuer, then connected to the approved HTTPS provider. Wi-Fi roaming, peer capacity, and physical tests for the remaining carriers are pending.
 
-With Arduino-ESP32 3.3.13, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,308,693 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The original test board kept its relay key and registered with the managed NATS route after the update. The five Dev Module targets and XIAO C3 and S3 compile on Arduino-ESP32 3.3.12.
+With Arduino-ESP32 3.3.13, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,308,535 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The original test board kept its relay key and registered with the managed NATS route after the update. The five Dev Module targets and XIAO C3 and S3 compile on Arduino-ESP32 3.3.12.
 
 Desktop Chromium and iPhone-emulated WebKit passed the local terminal tests on a fresh board with no saved upstream Wi-Fi. Earlier bus validation covered fractional oscillator profile recall, I²C empty scans and NACKs, SPI and UART internal loopbacks, and USB CDC binary data in both directions. I²C register access with an attached peripheral is pending.
 

@@ -50,6 +50,17 @@ for (const [engine, name, settings] of [
     await page.getByRole('button',{name:'Wi-Fi setup',exact:true}).click();
     const wifi = page.getByRole('dialog',{name:'Wi-Fi setup'});
     await wifi.getByRole('textbox',{name:'Wi-Fi network',exact:true}).waitFor();
+    if (process.env.ESP_PORTAL_FRESH === '1') {
+      const mode = wifi.getByLabel('Chat access');
+      const room = wifi.getByLabel('Room password');
+      assert.equal(await mode.inputValue(),'open');
+      assert.equal(await room.isVisible(),false);
+      await mode.selectOption('locked');
+      await room.waitFor();
+      assert.equal(await room.getAttribute('required'),'');
+      await mode.selectOption('open');
+      assert.equal(await room.isEnabled(),false);
+    }
     await wifi.getByRole('button',{name:'Close Wi-Fi setup'}).click();
     await wifi.waitFor({state:'hidden'});
     await page.getByRole('button',{name:'Device settings',exact:true}).click();
