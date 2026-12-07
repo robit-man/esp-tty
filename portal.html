@@ -1,6 +1,6 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover,interactive-widget=resizes-visual">
-<meta name="color-scheme" content="dark"><meta name="theme-color" content="#000000"><title>TTY | Setup</title>
+<meta name="color-scheme" content="dark"><meta name="theme-color" content="#000000"><title>TTY | Local</title>
 <style>
 :root{color-scheme:dark;--text:#f0f0f0;--muted:#9c9c9c;--edge:#292929;--strong:#515151;--surface:#0c0c0c;--hover:#1c1c1c;--green:#8cdda1;--amber:#e4bc74;--red:#ffabab;--r:10px;font:400 16px/1.4 system-ui,sans-serif;background:#000;color:var(--text);-webkit-text-size-adjust:100%;text-size-adjust:100%}
 *{box-sizing:border-box}html,body{margin:0;min-height:100%;background:#000;overscroll-behavior:none;touch-action:pan-x pan-y}body{min-height:100vh;min-height:100dvh;display:flex;padding:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}
@@ -9,12 +9,64 @@ header,.row{display:flex;align-items:center;gap:8px;min-width:0}header{justify-c
 button,input,select,a.action{font:inherit;color:inherit;touch-action:manipulation;-webkit-tap-highlight-color:transparent}button,input,select,a.action{width:100%;min-width:0;min-height:46px;border:1px solid var(--edge);border-radius:var(--r);background:var(--surface);padding:0 12px;font-size:16px}button,a.action{font-weight:550;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:7px;text-align:center;text-decoration:none}button:disabled{opacity:.46;cursor:default}button:not(:disabled):active,a.action:active{background:#292929}button.primary{background:var(--hover);border-color:var(--strong)}input:focus,select:focus{outline:none;border-color:#acacac}button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid #ccc;outline-offset:2px}input::placeholder{color:var(--muted)}select{appearance:none;-webkit-appearance:none;padding-right:32px;text-overflow:ellipsis;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%239c9c9c' stroke-width='1.5'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E");background-size:16px;background-repeat:no-repeat;background-position:right 10px center}
 .icon{width:46px;height:46px;flex:none;padding:0}.keybox{display:flex;align-items:center;gap:8px;padding:8px 0 8px 10px;border:1px solid var(--edge);border-radius:var(--r);background:var(--surface)}#key{display:block;flex:1;min-width:0;overflow-wrap:anywhere;font:400 12px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;user-select:all;-webkit-user-select:all}.keybox button{border:0;background:none;width:42px;height:42px;min-height:42px}.stack,form{display:grid;gap:8px;min-width:0;margin:0}.hint{font-size:13px;color:var(--muted);margin:0 3px;overflow-wrap:anywhere}.pill{display:flex;align-items:center;gap:5px;color:var(--muted);font-size:12px;white-space:nowrap}.dot{width:8px;height:8px;border-radius:50%;background:#767676}.pill[data-state=connecting]{color:var(--amber)}.pill[data-state=connecting] .dot{background:var(--amber)}.pill[data-state=online]{color:var(--green)}.pill[data-state=online] .dot{background:var(--green)}.pill[data-state=error]{color:var(--red)}.pill[data-state=error] .dot{background:var(--red)}
 .sep{border:0;border-top:1px solid var(--edge);margin:3px 0}details{border:1px solid var(--edge);border-radius:var(--r);padding:0 10px;font-size:13px;color:var(--muted)}summary{cursor:pointer;min-height:40px;display:flex;align-items:center;justify-content:space-between;gap:8px;list-style:none;touch-action:manipulation}summary::-webkit-details-marker{display:none}summary svg{width:13px;height:13px}details[open] summary svg{transform:rotate(180deg)}dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 10px;margin:0 0 10px;font-size:12px}dt,dd{margin:0}dd{text-align:right;color:var(--text);overflow-wrap:anywhere}#error{color:var(--red)}#note{color:var(--muted)}#assist{display:grid;gap:8px}.status-note{padding:0 3px;overflow-wrap:anywhere}.status-note:empty{display:none}.small{font-size:13px;min-height:40px}.reuse{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:13px;margin:0 3px;min-height:28px}.reuse input{width:18px;height:18px;min-height:0;accent-color:#aaa;flex:none;padding:0}.spinner{width:13px;height:13px;border:1.5px solid #515151;border-top-color:#f0f0f0;border-radius:50%;animation:spin .65s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.spinner{animation:none}}
+body{display:block;padding:0;overflow:hidden}
+#app{position:fixed;inset:var(--top,0) 0 auto;height:var(--height,100dvh);display:flex;flex-direction:column;padding-inline:env(safe-area-inset-left) env(safe-area-inset-right)}
+#controls{padding:max(5px,env(safe-area-inset-top)) 8px 2px;justify-content:flex-end;gap:2px}
+.tool{display:grid;place-items:center;flex:none;width:42px;height:42px;min-height:0;padding:0;border-color:transparent;background:none}
+#toggle-sessions{margin-right:auto}
+#toggle-sessions[aria-expanded=true] svg{transform:rotate(180deg)}
+#workspace{position:relative;display:flex;flex:1;min-height:0;border-top:1px solid var(--edge)}
+#pins{width:clamp(168px,26vw,248px);flex:none;border-right:1px solid var(--edge);overflow:auto;padding:10px;background:#000}
+#pin-list{list-style:none;margin:0;padding:0;font:12px/1.6 ui-monospace,monospace}
+#pin-list li{display:flex;align-items:baseline;gap:8px;padding:3px 0;overflow-wrap:anywhere}
+#pin-list b{white-space:nowrap}
+#pin-list span{color:var(--muted)}
+#terminal{position:relative;flex:1;min-width:0;overflow:hidden;display:flex;flex-direction:column}
+#screen{flex:1;min-height:0;overflow:auto;margin:0;padding:7px 10px;white-space:pre;font:var(--tty-size,14px)/1.25 ui-monospace,Consolas,monospace}
+#screen i{font-style:normal;background:#ccc;color:#000}
+#key-input{position:absolute;left:10px;top:8px;width:1px;min-height:1px;height:1px;opacity:0;padding:0;border:0;font-size:16px}
+#local-message{color:var(--muted);font:12px ui-monospace,monospace;padding:4px 10px}
+#soft-keys{display:none;padding:2px 8px max(4px,env(safe-area-inset-bottom));border-top:1px solid var(--edge);gap:3px}
+#soft-keys button{min-height:34px;padding:0;border:0;background:none;font:13px ui-monospace,monospace}
+@media(pointer:coarse){#soft-keys{display:flex}}
+@media(max-width:560px){#pins{position:absolute;inset:0 auto 0 0;z-index:2;width:min(70vw,230px);box-shadow:6px 0 16px #0008}}
+dialog.panel{max-width:calc(100% - 24px);max-height:90dvh;overflow:auto;color:var(--text)}
+dialog:not([open]){display:none}
+dialog::backdrop{background:#000a}
+.dialog-close{width:32px;height:32px}
+#font-down,#font-up{width:38px;min-height:36px;padding:0}
 </style></head><body>
-<main class="panel" aria-labelledby="title">
-<header><h1 id="title"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2" width="13" height="12" rx="2"/><path d="m4 5 3 3-3 3m5 0h3"/></svg>TTY <span style="font-weight:400;color:var(--muted)">/ setup</span></h1><span id="pill" class="pill" data-state="connecting"><i class="dot"></i><span id="state" role="status">Loading</span></span></header>
+<div id="app">
+<header id="controls">
+<button id="toggle-sessions" class="tool" type="button" aria-controls="pins" aria-expanded="false" aria-label="Show pins" title="Pins"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg></button>
+<button id="open-wifi" class="tool" type="button" aria-haspopup="dialog" aria-label="Wi-Fi setup" title="Wi-Fi setup"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 5a11 11 0 0 1 14 0M3.5 7.5a7 7 0 0 1 9 0M6 10a3.2 3.2 0 0 1 4 0m-2 2.5h.01"/></svg></button>
+<button id="open-device" class="tool" type="button" aria-haspopup="dialog" aria-label="Device settings" title="Device settings"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 2v12M8 2v12m5-12v12M1 6h4m1 4h4m1-6h4"/></svg></button>
+</header>
+<main id="workspace">
+<aside id="pins" aria-label="GPIO pins" hidden><h2 id="pins-title">Pins</h2><ul id="pin-list"></ul></aside>
+<section id="terminal" aria-label="Local terminal">
+<pre id="screen" aria-label="Terminal output"></pre>
+<textarea id="key-input" rows="1" aria-label="Terminal input" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" enterkeyhint="send"></textarea>
+<div id="local-message" role="status">Opening local terminal…</div>
+</section>
+</main>
+<div id="soft-keys" role="group" aria-label="Terminal keys">
+<button type="button" data-key="Escape">Esc</button><button type="button" data-key="interrupt">Ctrl+C</button>
+<button type="button" data-key="ArrowLeft" aria-label="Left">←</button><button type="button" data-key="ArrowUp" aria-label="Up">↑</button>
+<button type="button" data-key="ArrowDown" aria-label="Down">↓</button><button type="button" data-key="ArrowRight" aria-label="Right">→</button>
+<button type="button" data-key="Enter" aria-label="Enter">↵</button>
+</div>
+</div>
+<dialog class="panel" id="device-dialog" aria-labelledby="device-title">
+<header><h1 id="device-title">Device settings</h1><button type="button" class="tool dialog-close" data-close aria-label="Close device settings">×</button></header>
 <h2>Node address</h2><div class="keybox"><code id="key">Loading...</code><button id="copy" class="icon" type="button" aria-label="Copy node key" title="Copy node key"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="1.5"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg></button></div>
 <p class="hint" id="keyHint">Keep this key private.</p>
-<hr class="sep">
+<div class="row"><span>Text size</span><button id="font-down" type="button" aria-label="Smaller terminal text">−</button><button id="font-up" type="button" aria-label="Larger terminal text">+</button></div>
+<button id="reconnect" type="button" class="small">Reconnect terminal</button>
+<details id="diagnostics"><summary>Connection details <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></summary><dl id="status"></dl></details>
+</dialog>
+<dialog class="panel" id="wifi-dialog" aria-labelledby="wifi-title">
+<header><h1 id="wifi-title">Wi-Fi setup</h1><span id="pill" class="pill" data-state="connecting"><i class="dot"></i><span id="state">Setup</span></span><button type="button" class="tool dialog-close" data-close aria-label="Close Wi-Fi setup">×</button></header>
 <div id="settings" class="stack">
 <h2>Network</h2>
 <div id="savedRow" class="row" hidden><select id="saved" aria-label="Saved Wi-Fi networks"><option value="">Saved networks</option></select><button id="forget" class="icon" type="button" aria-label="Forget selected saved network" title="Forget selected network" disabled><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4h10M6 4V2h4v2M5 4l.5 10h5L11 4M7 7v4m2-4v4"/></svg></button></div>
@@ -34,9 +86,8 @@ button,input,select,a.action{font:inherit;color:inherit;touch-action:manipulatio
 <p id="note" class="hint status-note" aria-live="polite">Connecting to setup...</p>
 <button id="finish" class="primary" type="button" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 8 3.5 3.5 6.5-7"/></svg>Finish</button>
 <section id="assist" hidden><hr class="sep"><h2>Network sign-in</h2><button id="nat" class="small" type="button">Enable phone routing</button><div id="login" class="stack" hidden><p class="hint">Rejoin this Wi-Fi, open login and accept the network terms. Use Safari/Chrome; temporarily disable cellular or VPN if needed.</p><a class="action small" href="http://neverssl.com/" target="_blank" rel="noopener noreferrer">Open network login</a><button id="stop" class="small" type="button">Stop routing</button></div><button id="verify" class="small" type="button">Retry relay</button><p class="hint">Routing lasts 10 min. Use only with network permission.</p></section>
-<details id="diagnostics"><summary>Connection details <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></summary><dl id="status"></dl></details>
-<p class="hint" id="foot">Open setup Wi-Fi. Configure only in a trusted location.</p>
-</main>
+<p class="hint" id="foot">Stay on this Wi-Fi to use the local terminal.</p>
+</dialog>
 <script>
 const $=id=>document.getElementById(id), cfg=$('cfg');
 let csrf='',initial=false,busy=false,polling=false,online=false,finished=false,editing=false,last=null;
@@ -54,7 +105,7 @@ const rows=[['Wi-Fi',j.wifi],['Network',j.activeSSID||j.ssid||'-'],['Saved netwo
 const dl=$('status');dl.replaceChildren();for(const [k,v] of rows){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=k;dd.textContent=v||'-';dl.append(dt,dd)}
 const saved=$('saved'), names=j.profiles||[], signatureSaved=JSON.stringify(names);if(signatureSaved!==saved.dataset.rows){const previous=saved.value;saved.dataset.rows=signatureSaved;saved.replaceChildren(new Option('Saved networks ('+names.length+'/'+(j.maxProfiles||8)+')',''));for(const name of names)saved.add(new Option(name,name));if(names.includes(previous))saved.value=previous}
 const ns=$('networks'), list=j.networks||[], signature=JSON.stringify(list);if(signature!==ns.dataset.rows){ns.dataset.rows=signature;ns.replaceChildren(new Option('Choose network',''));for(const n of list)ns.add(new Option(n.ssid+' ('+n.rssi+' dBm'+(n.open?', open':'')+')',n.ssid));ns.hidden=!list.length}
-$('foot').textContent=online?'Setup closes after 5 min. Rejoin your usual Wi-Fi to open TTY.':j.bootSetup?'Leave setup Wi-Fi to select a saved network automatically.':'Open setup Wi-Fi. Configure only in a trusted location.';sync()}
+$('foot').textContent=online?'Setup closes after 5 min. Rejoin your usual Wi-Fi to open TTY.':j.bootSetup?'Leave setup Wi-Fi to select a saved network automatically.':'Stay on this Wi-Fi to use the local terminal.';sync()}
 async function refresh(force=false){if(polling||finished||busy&&!force)return;polling=true;try{const r=await fetch('/info',{cache:'no-store'});if(!r.ok)throw Error(r.status);display(await r.json())}catch(e){if(!finished){showState(online?'online':'error',online?'Online':'Link lost');$('note').textContent=online?'Setup link closed. Rejoin your usual Wi-Fi and open TTY.':'Setup link interrupted. Rejoin TTY Wi-Fi, then reload.'}}finally{polling=false}}
 async function act(path,body=new URLSearchParams()){if(busy||!csrf||finished)return;busy=true;$('error').hidden=true;sync();try{body.set('csrf',csrf);const r=await fetch(path,{method:'POST',body,cache:'no-store'});if(!r.ok)throw Error(await r.text()||r.status);if(path==='/resume'){finished=true;$('note').textContent='Selecting a saved Wi-Fi. Rejoin your usual network to open TTY.';$('assist').hidden=true;showState('connecting','Connecting')}else if(path==='/finish'){finished=true;$('note').textContent='Setup complete. Rejoin your usual Wi-Fi and open TTY.';$('assist').hidden=true;showState('online','Online')}else await refresh(true)}catch(e){$('error').textContent=String(e.message||e);$('error').hidden=false}finally{busy=false;sync()}}
 $('mode').onchange=mode;$('scan').onclick=()=>act('/scan');$('networks').onchange=e=>{if(e.target.value){$('ssid').value=e.target.value;$('wifi').value='';$('reuse').checked=!!(last&&(last.profiles||[]).includes(e.target.value));}sync()};$('ssid').oninput=()=>{syncReuse();sync()};$('saved').onchange=()=>{const name=$('saved').value;if(name){$('ssid').value=name;$('wifi').value='';$('reuse').checked=true;}sync()};$('forget').onclick=()=>{const name=$('saved').value;if(name&&confirm('Forget '+name+'?'))act('/forget',new URLSearchParams({ssid:name}))};$('remember').onclick=()=>{if(!$('ssid').reportValidity()||!$('wifi').reportValidity())return;act('/remember',new URLSearchParams(new FormData(cfg)))};$('reuse').onchange=syncReuse;$('resume').onclick=()=>act('/resume');
@@ -63,5 +114,178 @@ $('show').onclick=()=>{const show=$('wifi').type==='password';$('wifi').type=sho
 $('edit').onclick=()=>{editing=true;sync()};$('nat').onclick=()=>act('/nat');$('stop').onclick=()=>act('/stop');$('verify').onclick=()=>act('/verify');$('finish').onclick=()=>act('/finish');
 $('copy').onclick=async()=>{if(!last)return;const key=$('key');let ok=false;try{if(navigator.clipboard){await navigator.clipboard.writeText(key.textContent);ok=true}}catch(e){}if(!ok){const range=document.createRange();range.selectNodeContents(key);const sel=getSelection();sel.removeAllRanges();sel.addRange(range);try{ok=document.execCommand('copy')}catch(e){}if(ok)sel.removeAllRanges()}$('keyHint').textContent=ok?'Copied. Keep this key private.':'Key selected. Use Copy.';setTimeout(()=>{$('keyHint').textContent='Keep this key private.'},2500)};
 for(const name of ['gesturestart','gesturechange','gestureend'])document.addEventListener(name,e=>e.preventDefault(),{passive:false});document.addEventListener('touchmove',e=>{if(e.touches.length>1)e.preventDefault()},{passive:false});document.addEventListener('wheel',e=>{if(e.ctrlKey)e.preventDefault()},{passive:false});
-mode();refresh();setInterval(refresh,2000);
+const screen=$('screen'), keyboard=$('key-input'), pinList=$('pin-list');
+const termMessage=$('local-message'), pinDrawer=$('pins');
+let ttySize=14, columns=80, session='', outgoing='', terminalTimer=0;
+let attaching=true, waiting=false, closed=false, ready=false, pinsAt=0;
+try{session=sessionStorage.getItem('local-tty')||''}catch{}
+try{ttySize=Math.max(10,Math.min(24,Number(localStorage.getItem('tty-size'))||14))}catch{}
+screen.style.setProperty('--tty-size',ttySize+'px');
+function saveSession(id){
+  session=id;
+  try{sessionStorage.setItem('local-tty',id)}catch{}
+}
+
+// The node emits the same terminal records here and over the relay.
+// Keep the active display and alternate watch screen independent.
+const newScreen=()=>({lines:[''],row:0,col:0});
+let displayBuffer=newScreen(), alternate=null, visibleCaret=true, fragment='';
+function feed(text){
+  const atBottom=screen.scrollTop+screen.clientHeight>=screen.scrollHeight-32;
+  let s=fragment+text;
+  fragment='';
+  for(let i=0;i<s.length;i++){
+    const ch=s[i];
+    if(ch==='\x1b'){
+      const match=/^\x1b\[(\??\d*)([A-Za-z])/.exec(s.slice(i));
+      if(!match){fragment=s.slice(i);break}
+      const [,param,command]=match;
+      if(param==='?1049'&&command==='h'&&!alternate){alternate=displayBuffer;displayBuffer=newScreen()}
+      else if(param==='?1049'&&command==='l'&&alternate){displayBuffer=alternate;alternate=null}
+      else if(param==='?25')visibleCaret=command==='h';
+      else if(command==='C')displayBuffer.col+=(Number(param)||1);
+      else if(command==='K')displayBuffer.lines[displayBuffer.row]='';
+      else if(command==='H'){displayBuffer.row=0;displayBuffer.col=0}
+      else if(command==='J')displayBuffer=newScreen();
+      i+=match[0].length-1;
+      continue;
+    }
+    const b=displayBuffer;
+    if(ch==='\r')b.col=0;
+    else if(ch==='\n'){if(++b.row===b.lines.length)b.lines.push('')}
+    else if(ch>=' '){
+      if(b.col>=columns){if(++b.row===b.lines.length)b.lines.push('');b.col=0}
+      const line=b.lines[b.row].padEnd(b.col);
+      b.lines[b.row]=line.slice(0,b.col)+ch+line.slice(++b.col);
+    }
+  }
+  const b=displayBuffer;
+  if(b.lines.length>384)b.row-=b.lines.splice(0,b.lines.length-384).length;
+  const top=b.lines.slice(0,b.row), rest=b.lines.slice(b.row+1);
+  const line=b.lines[b.row].padEnd(b.col+1), cursor=document.createElement('i');
+  cursor.textContent=line[b.col];
+  screen.replaceChildren(top.concat(line.slice(0,b.col)).join('\n'),
+    visibleCaret?cursor:cursor.textContent,[line.slice(b.col+1),...rest].join('\n'));
+  if(alternate||atBottom||document.activeElement===keyboard)screen.scrollTop=screen.scrollHeight;
+}
+function schedule(ms=0){clearTimeout(terminalTimer);if(!waiting)terminalTimer=setTimeout(exchange,ms)}
+function report(message){termMessage.textContent=message;termMessage.hidden=!message}
+function sendKeys(text){
+  if(closed)return;
+  outgoing+=text;
+  schedule();
+}
+async function localRequest(args){
+  const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),5000);
+  try{
+    return await fetch('/tty',{method:'POST',body:new URLSearchParams({csrf,id:session,...args}),signal:controller.signal});
+  }finally{clearTimeout(timeout)}
+}
+async function updatePins(){
+  const rows=[];
+  let start=0,board;
+  do{
+    const r=await localRequest({action:'pins',start});
+    if(!r.ok)throw Error();
+    const data=await r.json();
+    rows.push(...data.pins);board=data.board;start=data.next;
+  }while(start===rows.length&&start<49);
+  $('pins-title').textContent=board;
+  pinList.replaceChildren(...rows.map(pin=>{
+    const row=document.createElement('li'), name=document.createElement('b'), value=document.createElement('span');
+    name.textContent=pin.pin;name.title='GPIO'+pin.gpio;
+    value.textContent=[pin.reserved?'reserved':pin.mode,pin.duty??pin.value,pin.label].filter(v=>v!==null&&v!=='').join(' · ');
+    row.append(name,value);
+    return row;
+  }));
+}
+async function exchange(){
+  if(closed||finished)return;
+  if(!csrf){schedule(500);return}
+  waiting=true;
+  let next=450;
+  const data=outgoing.slice(0,100);
+  outgoing=outgoing.slice(data.length);
+  try{
+    const r=await localRequest({action:attaching?'attach':'io',cols:columns,data});
+    if(r.status===409&&session){saveSession('');reconnect();return}
+    if(!r.ok)throw Error(r.status);
+    const text=await r.text();
+    saveSession(r.headers.get('X-TTY-Session')||'');
+    attaching=false;closed=!session;ready=r.headers.get('X-TTY-Ready')==='1';
+    if(text)feed(text);
+    report(closed?'Terminal closed. Click the terminal to reconnect.':'');
+    if(!pinDrawer.hidden){
+      if(!ready)$('pins-title').textContent='Unlock the terminal to view pins';
+      else if(Date.now()>=pinsAt&&!outgoing){
+        pinsAt=Date.now()+750;
+        try{await updatePins()}catch{$('pins-title').textContent='Pins unavailable'}
+      }
+    }
+  }catch{report('Local terminal link interrupted. Reconnecting…');next=1500}
+  finally{waiting=false;schedule(outgoing?0:document.hidden?1500:next)}
+}
+function reconnect(){
+  closed=false;attaching=true;outgoing='';displayBuffer=newScreen();alternate=null;visibleCaret=true;fragment='';
+  screen.replaceChildren();schedule();
+}
+const keys={Enter:'\r',Escape:'\x1b',Tab:'\t',Backspace:'\x7f',Delete:'\x1b[3~',Home:'\x1b[H',End:'\x1b[F',
+  ArrowUp:'\x1b[A',ArrowDown:'\x1b[B',ArrowRight:'\x1b[C',ArrowLeft:'\x1b[D',interrupt:'\x03'};
+keyboard.onkeydown=e=>{
+  const ch=e.ctrlKey&&e.key==='c'&&!getSelection().toString()?keys.interrupt:
+    e.ctrlKey&&e.key==='l'?'\x0c':!e.metaKey&&!e.ctrlKey?keys[e.key]:null;
+  if(ch&&!e.isComposing){e.preventDefault();sendKeys(ch)}
+};
+keyboard.onbeforeinput=e=>{
+  if(e.inputType==='deleteContentBackward'&&e.cancelable){e.preventDefault();sendKeys(keys.Backspace)}
+};
+function typed(){
+  const value=keyboard.value.replace(/[^\x20-\x7e\n\r]/g,'');
+  keyboard.value='';
+  if(value)sendKeys(value);
+}
+keyboard.oninput=e=>{if(!e.isComposing)typed()};
+keyboard.oncompositionend=()=>queueMicrotask(typed);
+screen.onclick=()=>{
+  if(getSelection().toString())return;
+  if(closed)reconnect();
+  keyboard.focus({preventScroll:true});
+};
+termMessage.onclick=screen.onclick;
+for(const b of document.querySelectorAll('[data-key]')){
+  b.onpointerdown=e=>e.preventDefault();
+  b.onclick=()=>{sendKeys(keys[b.dataset.key]);keyboard.focus({preventScroll:true})};
+}
+$('toggle-sessions').onclick=e=>{
+  pinDrawer.hidden=!pinDrawer.hidden;
+  e.currentTarget.setAttribute('aria-expanded',String(!pinDrawer.hidden));
+  e.currentTarget.setAttribute('aria-label',pinDrawer.hidden?'Show pins':'Hide pins');
+  pinsAt=0;measure();schedule();
+};
+for(const name of ['device','wifi']){
+  const dialog=$(name+'-dialog');
+  $('open-'+name).onclick=()=>{keyboard.blur();dialog.showModal()};
+  dialog.querySelector('[data-close]').onclick=()=>dialog.close();
+}
+$('reconnect').onclick=()=>{$('device-dialog').close();reconnect()};
+function measure(){
+  const c=document.createElement('canvas').getContext('2d');
+  c.font=getComputedStyle(screen).font;
+  columns=Math.max(2,Math.floor((screen.clientWidth-20)/(c.measureText('M').width||8)));
+}
+for(const [id,n] of [['font-down',-1],['font-up',1]])$(id).onclick=()=>{
+  ttySize=Math.max(10,Math.min(24,ttySize+n));
+  try{localStorage.setItem('tty-size',ttySize)}catch{}
+  screen.style.setProperty('--tty-size',ttySize+'px');measure();schedule();
+};
+const viewport=window.visualViewport, app=$('app');
+function fit(){
+  app.style.setProperty('--top',(viewport?.offsetTop||0)+'px');
+  app.style.setProperty('--height',(viewport?.height||innerHeight)+'px');
+  measure();schedule();
+}
+viewport?.addEventListener('resize',fit);
+viewport?.addEventListener('scroll',fit);
+window.addEventListener('resize',fit);
+mode();refresh();setInterval(refresh,2000);fit();
 </script></body></html>

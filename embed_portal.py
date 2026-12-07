@@ -3,7 +3,7 @@
 
 import argparse
 from pathlib import Path
-import zlib
+import gzip
 
 
 def main():
@@ -14,7 +14,7 @@ def main():
     sketch = root / "node.ino"
     original = sketch.read_text(encoding="utf-8")
     page = (root / "portal.html").read_bytes()
-    packed = zlib.compress(page, level=9)
+    packed = gzip.compress(page, compresslevel=9, mtime=0)
     begin = "// BEGIN GENERATED PORTAL (python3 embed_portal.py)"
     end = "// END GENERATED PORTAL"
     prefix, found, rest = original.partition(begin)
@@ -22,8 +22,7 @@ def main():
         parser.error("The sketch is missing the portal markers")
     generated = [
         begin,
-        f"static constexpr size_t PORTAL_SIZE={len(page)};",
-        "static const uint8_t PORTAL_ZLIB[] PROGMEM={",
+        "static const uint8_t PORTAL_GZIP[] PROGMEM={",
     ]
     for start in range(0, len(packed), 16):
         generated.append("  " + ",".join(f"0x{value:02x}" for value in packed[start:start + 16]) + ",")

@@ -222,20 +222,20 @@ Use TTY's local stdio MCP server for direct structured access from an agent. It 
 
 ### First boot
 
-1. The node creates or loads its unique identity and starts an **open, passwordless** Wi-Fi AP named `TTY-NODE-<factory MAC in lowercase hex>`.
-2. Join that Wi-Fi from a phone or computer. The captive portal should open automatically. If it does not, browse to `http://192.168.4.1/`.
-3. Copy/save the 64-character connection key displayed on the portal **before** configuring Wi-Fi.
-4. Scan for a network, or enter its SSID manually. Enter the upstream Wi-Fi password if required.
+1. The node creates or loads its identity and starts a password-protected hotspot named `TTY-NODE-<factory MAC in lowercase hex>`. Its stable setup password is printed on the USB serial console at 115200 baud. Send `s` for status or `p` to reopen the hotspot.
+2. Join that Wi-Fi from a phone or computer. Open the captive portal or browse to `http://192.168.4.1/`. If upgrading from the open hotspot, forget the old Wi-Fi entry before joining.
+3. Start using the local terminal immediately. The top-left arrow opens the live pin drawer. Open **Device settings** for the relay key, text size, and connection details.
+4. To connect the board to an upstream network, open **Wi-Fi setup**, scan or enter an SSID, and enter that network's password if required.
 5. Choose an open chat room or a password-protected chat room; the latter requires an 8–64 printable ASCII character password.
 6. Select **Connect**. The ESP associates with Wi-Fi, obtains an IP, checks Internet reachability, synchronizes time and registers its outbound TLS WebSocket. Only then is the new Wi-Fi profile and global room configuration committed.
 7. Once relay registration is acknowledged and configuration is saved, select **Finish**, or allow the setup AP to close automatically after five minutes of successful registration.
 8. Return to your usual network, open [TTY](https://robit-man.github.io/tty/), and enter the key and optional nickname. If the room is protected, enter its password at the terminal prompt.
 
-The captive portal remains local, with no external assets. It has a compact TTY-style onboarding layout, responsive mobile sizing and viewport rules intended to suppress pinch and input-focus zoom (browser/OS accessibility settings may override these rules).
+The captive portal serves the complete local interface from the node. The terminal uses the same command editor, GPIO and bus commands, chat, and room password rules as the relay connection. Touch devices get terminal keys above the keyboard.
 
 ### Every subsequent boot
 
-A configured node always opens its passwordless setup hotspot for a 20-second window before attempting saved Wi-Fi. A phone or computer joining the hotspot during that period holds the setup mode. It remains available while at least one setup station is associated.
+A configured node opens its protected setup hotspot for 20 seconds before attempting saved Wi-Fi. A phone or computer joining the hotspot during that period holds setup mode. Use the local terminal while that device stays associated.
 
 - No station joins: automatically select a saved network after 20 seconds.
 - At least one station joins: hold setup until everyone leaves, the operator submits a configuration, or selects **Use saved networks**.
@@ -246,7 +246,7 @@ A configured node always opens its passwordless setup hotspot for a 20-second wi
 
 ```mermaid
 flowchart TD
-    Power["Power on"] --> AP["Start open setup AP"]
+    Power["Power on"] --> AP["Start secured setup hotspot"]
     AP --> Saved{"Saved profiles?"}
     Saved -->|No| Setup["Configure first Wi-Fi"]
     Saved -->|Yes| Window["20-second setup window"]
@@ -576,8 +576,9 @@ All setup endpoints belong to the local setup AP; they are not part of the publi
 
 | Method | Path | Function |
 |---|---|---|
-| GET | `/` | Embedded captive onboarding page |
+| GET | `/` | Embedded local terminal and captive onboarding |
 | GET | `/info` | Node key, CSRF token, connection status, saved SSIDs and network scan results |
+| POST | `/tty` | Attach a local terminal, exchange terminal records, or read the pin drawer |
 | POST | `/save` | Stage a new/updated profile and global room access; commit after relay ready |
 | POST | `/remember` | Save a Wi-Fi profile for later without network verification (idle setup only) |
 | POST | `/forget` | Remove a saved SSID; idle setup only, retain at least one |
@@ -591,6 +592,8 @@ All setup endpoints belong to the local setup AP; they are not part of the publi
 Mutating endpoints accept URL-encoded form data with the current `csrf` token. For `/save`, fields are `ssid`, `wifi`, `mode` (open, locked or keep), `room` (the new room password when locked), and optional `reuse=1` (reuse the saved credential for that exact SSID). `/remember` accepts `ssid`, `wifi` and optional `reuse=1`; `/forget` accepts `ssid`. All require the current CSRF token. The `/info` response includes `profiles` (array of SSID strings only), `maxProfiles`, `activeSSID`, `canManage`, and `bootSetup`. No stored Wi-Fi password is returned. SSID is 1–32 bytes; Wi-Fi password is empty for an open upstream network, 8–63 bytes for a normal passphrase or 64 hexadecimal characters. A successful POST typically returns HTTP 202 because work runs asynchronously in the main loop. Validation and state errors use 400, 403 or 409; an internal password-derivation failure returns 500.
 
 The status endpoint exposes separate Wi-Fi association, IP, Internet probe, time synchronization, relay state/detail and configuration state. The node uses an AP-bound wildcard DNS responder for captive discovery (IPv4 address answers, no recursive DNS) and redirects unrecognized local HTTP requests back to the portal while phone routing is off. The setup API checks the local AP interface and host, and requires a random 128-bit CSRF token for POST requests. An HTTP 204 probe response is only a reachability hint; a registration acknowledgment is the authoritative success condition.
+
+`POST /tty` accepts `action=attach|io|pins|close`, an `id`, the AP's `csrf`, and optional `data`, `cols`, or pin-page `start`. The first attach omits the ID. Terminal output includes its ANSI sequences and an `X-TTY-Session` header. The ID is scoped to the station's IP. The room password is required before reading pin state when room protection is enabled. Local sessions expire after 30 seconds of inactivity.
 
 ## Persistent storage and resource limits
 
@@ -642,7 +645,7 @@ Thirty-two slots are a compile-time upper bound, not a benchmark or guaranteed s
 - The ESP decrypts messages to implement the room. Other admitted users receive messages from the ESP; this is not peer-to-peer sender-only encryption or a zero-knowledge server.
 - The relay can observe connection timing, routing information, frame sizes and admission credentials, and can deny or interrupt service.
 - The firmware validates the relay's TLS certificate using the ESP certificate bundle; a valid system clock is needed.
-- The open setup AP and local HTTP portal are intentionally convenient, not a secure management network. Anyone within range while setup is active may attempt to view the key or configuration traffic, connect during the startup window, or hold the setup AP open. Keep the device in a trusted physical environment during power-up. The CSRF token and interface checks are not a substitute for access authentication or encryption. Provision in a trusted physical environment and close setup promptly.
+- The setup hotspot uses a separate device-specific password delivered over USB serial. The portal serves HTTP on that hotspot and grants provisioning access to devices that join it. Keep the hotspot password private. The terminal also enforces the room password when enabled.
 - Chat history and persisted Wi-Fi settings are not application-level encrypted at rest. Use suitable ESP flash encryption, secure boot and device protections if your deployment requires them.
 - The implementation is not formally audited and has no per-user account system, key revocation, guaranteed service availability or delivery guarantee for arbitrary network failures.
 
@@ -668,12 +671,16 @@ Thirty-two slots are a compile-time upper bound, not a benchmark or guaranteed s
 Serial commands at 115200 baud:
 
 - `s` — print status.
-- `p` — reopen the open setup portal.
+- `p` — reopen the protected setup hotspot and print its Wi-Fi credentials.
 - `k` — print the private connection key; avoid exposing the output publicly.
 
 **Validation status.** A physical v22 build joined its saved Wi-Fi and preserved its key. Chromium completed a Noise handshake and ran `/who` over NATS, STOMP, and an independent HTTPS mailbox with Pointblank DNS blocked. The HTTPS case used a compact CA bundle. The board rejected a trusted chain with a mismatched name and a certificate from an untrusted issuer, then connected to the approved HTTPS provider. Wi-Fi roaming, peer capacity, and physical tests for the remaining carriers are pending.
 
-With Arduino-ESP32 3.3.13, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,309,507 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The flashed board kept its relay key and registered with the managed NATS route. Live Chromium and stdio MCP tests verified fractional oscillators and profile recall, pin maps, command recall, cursor editing, an empty I²C scan and NACK handling, SPI transfers, UART writes, and binary USB CDC in both directions. A temporary internal hardware loopback build verified 64-byte SPI transfers in modes 0–3 and 64-byte UART transfers at 1,200, 9,600, 115,200 and 2,000,000 baud. The five Dev Module targets and XIAO C3 and S3 compile on Arduino-ESP32 3.3.12. Peripheral register access with an attached I²C device is pending.
+With Arduino-ESP32 3.3.13, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,308,699 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The original test board kept its relay key and registered with the managed NATS route after the update. The five Dev Module targets and XIAO C3 and S3 compile on Arduino-ESP32 3.3.12.
+
+Desktop Chromium and iPhone-emulated WebKit passed the local terminal tests on a fresh board with no saved upstream Wi-Fi. Earlier bus validation covered fractional oscillator profile recall, I²C empty scans and NACKs, SPI and UART internal loopbacks, and USB CDC binary data in both directions. I²C register access with an attached peripheral is pending.
+
+On a computer associated with the setup hotspot while the board has no upstream connection, run `TTY_PLAYWRIGHT=/path/to/playwright/index.mjs node tests/portal-live.mjs`. It checks the terminal, live GPIO drawer, settings, cursor edits, watch screen and reload in desktop Chromium and iPhone-emulated WebKit. Use a bench XIAO ESP32-C6 with its LED in off mode. Set `ESP_PORTAL_FRESH=1` to require an unconfigured board or set `ESP_TTY_PASSWORD_FILE` to a private file for a protected room.
 
 A generated registry enabling every native route family used **1,304,554 bytes** with the SDK CA bundle and **1,236,098 bytes** with a 528-byte test bundle containing two roots. Both builds use the same stock partition table. HTTPS polling uses the mailbox's length-delimited binary protocol over a verified TLS connection. It bounds header and response sizes and keeps a connection open when the mailbox allows it.
 
