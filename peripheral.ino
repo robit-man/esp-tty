@@ -53,6 +53,10 @@
 #include <esp_timer.h>
 #include <esp_crt_bundle.h>
 #include <driver/gpio.h>
+#include <driver/ledc.h>
+#include <hal/ledc_ll.h>
+#include <esp_clk_tree.h>
+#include <atomic>
 #include <hal/uart_ll.h>
 #include <esp_rom_gpio.h>
 #include <esp_private/periph_ctrl.h>
@@ -90,6 +94,7 @@
 struct Peer;
 struct Record;
 struct PinSetting;
+struct Oscillator;
 struct PinStore;
 
 // Explicit declarations for Arduino IDE 1.x and its auto-prototype pass.
@@ -2139,23 +2144,22 @@ static constexpr uint8_t gpioPins[]={255};
 #endif
 static constexpr bool gpioSupported=gpioPins[0]!=255;
 static constexpr unsigned gpioCount=sizeof gpioPins, gpioProfiles=4;
-static constexpr unsigned gpioPwmHz=1000, gpioCarrierHz=31250, gpioWaveTickUs=250;
-static constexpr uint32_t gpioTimedMax=100000;
+static constexpr unsigned gpioPwmHz=1000;
 enum GPIOMode : uint8_t { PinOff, PinIn, PinUp, PinDown, PinOut, PinDrain, PinAnalog, PinPWM };
 static const char *const gpioModes[]={"off","in","pullup","pulldown","out","open-drain","analog","pwm"};
 enum GPIOWave : uint8_t { WaveSquare, WaveSine, WaveTriangle, WaveSaw };
 static const char *const gpioWaves[]={"square","sine","triangle","saw"};
 static_assert(gpioCount*60+100<FRAME,"GPIO table must fit an encrypted terminal frame");
-static const char gpioProfileKey[]="gpio-v3";
-struct PinSetting { uint8_t mode, level; char label[17]; uint8_t wave; uint32_t milliHz; };
+static const char gpioProfileKey[]="gpio-v4";
+struct PinSetting { uint8_t mode, level; char label[17]; uint8_t wave; uint64_t milliHz; };
 struct PinProfile { char name[16]; PinSetting pins[gpioCount]; };
 struct PinStore { uint32_t version; uint8_t boot; PinProfile entries[gpioProfiles]; };
-static PinStore pinStore{3};
+static PinStore pinStore{4};
 static PinSetting pinSettings[gpioCount]{};
 static adc_oneshot_unit_handle_t gpioADC=nullptr;
 static SemaphoreHandle_t gpioWaveLock=nullptr;
 static esp_timer_handle_t gpioWaveTimer=nullptr;
-static int16_t gpioLastDuty[gpioCount]{};
+static std::atomic<int> gpioLastDuty[gpioCount]{};
 
 static bool gpioText(const char *s,size_t limit,bool name){
   size_t n=strnlen(s,limit);
@@ -2190,69 +2194,107 @@ static bool gpioModeAllowed(unsigned i,unsigned mode){
   if(mode==PinAnalog)return gpioAnalogChannel(i)>=0;
   return mode==PinIn||GPIO_IS_VALID_OUTPUT_GPIO(gpioPins[i]);
 }
-static uint32_t gpioSignalFrequency(const PinSetting &pin){return pin.milliHz?pin.milliHz:gpioPwmHz*1000;}
-static bool gpioTimed(const PinSetting &pin){
-  return pin.mode==PinPWM&&(pin.wave!=WaveSquare||gpioSignalFrequency(pin)%1000);
+static uint64_t gpioSignalFrequency(const PinSetting &pin){return pin.milliHz?pin.milliHz:gpioPwmHz*1000;}
+
+#if CONFIG_IDF_TARGET_ESP32C6
+static constexpr ledc_clk_cfg_t gpioLedcClock=LEDC_USE_PLL_DIV_CLK;
+#else
+static constexpr ledc_clk_cfg_t gpioLedcClock=LEDC_USE_APB_CLK;
+#endif
+#if defined(LEDC_CLK_DIV_TIMER0_V)
+static constexpr uint32_t gpioMaxDivider=LEDC_CLK_DIV_TIMER0_V;
+#elif defined(LEDC_DIV_NUM_LSTIMER0_V)
+static constexpr uint32_t gpioMaxDivider=LEDC_DIV_NUM_LSTIMER0_V;
+#else
+static constexpr uint32_t gpioMaxDivider=LEDC_CLK_DIV_LSTIMER0_V;
+#endif
+static constexpr uint32_t gpioDividerUnit=1u<<LEDC_LL_FRACTIONAL_BITS;
+static constexpr uint64_t gpioPhasePeriod=1000000000ULL;
+static uint32_t gpioClockHz;
+static unsigned gpioMinTickUs;
+
+struct Oscillator {
+  uint32_t divider, tickUs;
+  uint16_t samples;
+  uint8_t bits;
+};
+static Oscillator gpioOscillators[gpioCount]{};
+static uint8_t gpioChannels[gpioCount]{}, gpioTimers[gpioCount]{};
+static uint64_t gpioWaveNext[gpioCount]{};
+
+static ledc_mode_t gpioSpeed(unsigned i){return (ledc_mode_t)((gpioChannels[i]-1)/SOC_LEDC_CHANNEL_NUM);}
+static ledc_channel_t gpioChannel(unsigned i){return (ledc_channel_t)((gpioChannels[i]-1)%SOC_LEDC_CHANNEL_NUM);}
+
+static uint64_t gpioClockMilliHz(){
+  if(!gpioClockHz)esp_clk_tree_src_get_freq_hz((soc_module_clk_t)gpioLedcClock,
+    ESP_CLK_TREE_SRC_FREQ_PRECISION_CACHED,&gpioClockHz);
+  return uint64_t(gpioClockHz)*1000;
 }
-static unsigned gpioPwmFrequency(const PinSetting &pin){
-  return gpioTimed(pin)?gpioCarrierHz:gpioSignalFrequency(pin)/1000;
+static unsigned gpioMinimumTick(){
+  // Espressif's approximate task-dispatch floor is 50 us at 240 MHz.
+  // Scale the cycle budget to the active CPU clock.
+  if(!gpioMinTickUs){
+    const unsigned cpu=getCpuFrequencyMhz();
+    gpioMinTickUs=(50u*240+cpu-1)/cpu;
+  }
+  return gpioMinTickUs;
 }
-static uint32_t gpioParseFrequency(double hz){
-  if(!(hz>=0.001&&hz<=UINT32_MAX/1000.0))return 0;
-  return (uint32_t)(hz*1000+0.5);
+static uint64_t gpioMaxFrequency(unsigned wave){
+  const auto clock=gpioClockMilliHz();
+  if(wave==WaveSquare)return clock/2; // one high clock and one low clock
+  return min(clock/256,gpioPhasePeriod/gpioMinimumTick())/4;
 }
-static uint32_t gpioParseHzText(const char *text){
-  uint32_t value=0,scale=1000;
+static Oscillator gpioPlan(const PinSetting &pin){
+  if(pin.mode!=PinPWM)return {};
+  const uint64_t frequency=gpioSignalFrequency(pin),clock=gpioClockMilliHz();
+  if(!clock||frequency>gpioMaxFrequency(pin.wave))return {};
+  if(pin.wave==WaveSquare){
+    for(unsigned bits=SOC_LEDC_TIMER_BIT_WIDTH;bits;--bits){
+      // Keep eight duty bits where possible. Extra timer bits extend the low-frequency range.
+      if(bits>8 && (clock*gpioDividerUnit/256)/frequency<=gpioMaxDivider)continue;
+      const uint64_t scaled=frequency<<bits;
+      const uint64_t divider=(clock*gpioDividerUnit+scaled/2)/scaled;
+      if(divider>=gpioDividerUnit&&divider<=gpioMaxDivider)return {(uint32_t)divider,0,0,(uint8_t)bits};
+    }
+    // Below the slowest LEDC period, time the GPIO edges directly.
+    if(pin.level==0||pin.level==255)return {0,0,0,1};
+    const uint64_t shortest=(gpioPhasePeriod*min(unsigned(pin.level),255u-pin.level))/(255*frequency);
+    return {0,(uint32_t)max(uint64_t(gpioMinimumTick()),shortest/2),2,1};
+  }
+  const uint64_t updateRate=min(clock/256,gpioPhasePeriod/gpioMinimumTick());
+  unsigned samples=256;
+  while(samples>4&&frequency*samples>updateRate)samples/=2;
+  return {gpioDividerUnit,(uint32_t)(gpioPhasePeriod/(frequency*samples)),(uint16_t)samples,8};
+}
+static uint64_t gpioParseFrequency(double hz){
+  if(!(hz>=0.001&&hz<UINT64_MAX/1000.0))return 0;
+  return (uint64_t)(hz*1000+0.5);
+}
+static uint64_t gpioParseHzText(const char *text){
+  uint64_t value=0;
+  unsigned scale=1000;
   bool dot=false;
   for(;*text;text++){
     if(*text=='.'&&!dot){dot=true;continue;}
     if(*text<'0'||*text>'9')return 0;
     if(dot&&!(scale/=10))return 0;
-    const unsigned digit=(*text-'0')*scale, multiplier=dot?1:10;
-    if(value>(UINT32_MAX-digit)/multiplier)return 0;
+    const unsigned digit=(*text-'0')*scale,multiplier=dot?1:10;
+    if(value>(UINT64_MAX-digit)/multiplier)return 0;
     value=value*multiplier+digit;
   }
   return value;
 }
-static const char *gpioFormatFrequency(uint32_t milliHz,char *text){
-  unsigned whole=milliHz/1000, fraction=milliHz%1000;
-  if(!fraction)snprintf(text,16,"%u",whole);
+static const char *gpioFormatFrequency(uint64_t milliHz,char *text){
+  unsigned long whole=milliHz/1000;
+  unsigned fraction=milliHz%1000;
+  if(!fraction)snprintf(text,16,"%lu",whole);
   else{
-    size_t len=snprintf(text,16,"%u.%03u",whole,fraction);
-    while(text[len-1]=='0')text[--len]=0;
+    size_t len=snprintf(text,16,"%lu.%03u",whole,fraction);
+    if(len<16)while(text[len-1]=='0')text[--len]=0;
   }
   return text;
 }
-static void gpioWaveTick(void*){
-  static const uint8_t sine[]={
-    128,152,176,198,218,234,245,253,255,253,245,234,218,198,176,152,
-    128,103,79,57,37,21,10,2,0,2,10,21,37,57,79,103
-  };
-  if(xSemaphoreTake(gpioWaveLock,0)!=pdTRUE)return;
-  const uint64_t at=esp_timer_get_time();
-  for(unsigned i=0;i<gpioCount;i++){
-    const auto &pin=pinSettings[i];
-    if(!gpioTimed(pin))continue;
-    static constexpr uint64_t period=1000000000;
-    const uint64_t elapsed=(at*gpioSignalFrequency(pin))%period;
-    const unsigned phase=elapsed*256/period;
-    const unsigned sample=pin.wave==WaveSine?sine[phase>>3]:
-      pin.wave==WaveTriangle?(phase<128?2*phase:511-2*phase):phase;
-    const int duty=pin.wave==WaveSquare?(elapsed*255<period*pin.level?255:0):
-      (sample*pin.level+127)/255;
-    if(duty!=gpioLastDuty[i]&&ledcWrite(gpioPins[i],duty))gpioLastDuty[i]=duty;
-  }
-  xSemaphoreGive(gpioWaveLock);
-}
-static bool gpioStartWaveTimer(){
-  if(!gpioWaveLock)gpioWaveLock=xSemaphoreCreateMutex();
-  if(!gpioWaveLock)return false;
-  if(!gpioWaveTimer){
-    esp_timer_create_args_t args{};args.callback=gpioWaveTick;args.name="gpio-wave";args.skip_unhandled_events=true;
-    if(esp_timer_create(&args,&gpioWaveTimer)!=ESP_OK)return false;
-  }
-  return esp_timer_is_active(gpioWaveTimer)||esp_timer_start_periodic(gpioWaveTimer,gpioWaveTickUs)==ESP_OK;
-}
+
 static bool gpioDigitalConfig(gpio_num_t pin,uint8_t mode){
   gpio_config_t cfg{};
   cfg.pin_bit_mask=1ULL<<pin;
@@ -2262,48 +2304,165 @@ static bool gpioDigitalConfig(gpio_num_t pin,uint8_t mode){
   cfg.pull_down_en=mode==PinDown?GPIO_PULLDOWN_ENABLE:GPIO_PULLDOWN_DISABLE;
   return gpio_config(&cfg)==ESP_OK;
 }
-static bool gpioDrive(unsigned i,const PinSetting &next){
-  gpio_num_t pin=(gpio_num_t)gpioPins[i];
-  const auto &current=pinSettings[i];
-  if(next.mode==PinPWM){
-    const bool attach=current.mode!=PinPWM||gpioPwmFrequency(current)!=gpioPwmFrequency(next);
-    if(attach&&current.mode==PinPWM&&!ledcDetach(pin))return false;
-    if((!attach||ledcAttach(pin,gpioPwmFrequency(next),8))&&
-       (gpioTimed(next)||ledcWrite(pin,next.level)))return true;
-    if(attach){
-      ledcDetach(pin);
-      if(current.mode==PinPWM){
-        if(ledcAttach(pin,gpioPwmFrequency(current),8)){
-          if(!gpioTimed(current))ledcWrite(pin,current.level);
-          gpioLastDuty[i]=-1;
-        }else{gpioDigitalConfig(pin,PinOff);pinSettings[i]={};}
-      }else{
-        if(gpioOutput(current.mode))gpio_set_level(pin,current.level);
-        gpioDigitalConfig(pin,current.mode);
-      }
-    }
-    return false;
-  }else{
-    if(current.mode==PinPWM&&!ledcDetach(pin))return false;
-    if(gpioOutput(next.mode)&&gpio_set_level(pin,next.level)!=ESP_OK)return false;
-    if(next.mode!=current.mode&&!gpioDigitalConfig(pin,next.mode))return false;
-  }
+static unsigned gpioHardwareDuty(unsigned level,unsigned bits){
+  return (level*(1u<<min(bits,8u))+127)/255u << (bits>8?bits-8:0);
+}
+static bool gpioWriteDuty(unsigned i,unsigned duty){
+  if(!gpioChannels[i])return gpio_set_level((gpio_num_t)gpioPins[i],duty!=0)==ESP_OK;
+  unsigned bits=gpioOscillators[i].bits;
+  // Max-width counters cannot represent 2^bits in the duty register.
+  const auto channel=gpioChannel(i);
+  const auto speed=gpioSpeed(i);
+  auto *hw=LEDC_LL_GET_HW();
+  ledc_ll_set_duty_int_part(hw,speed,channel,min(gpioHardwareDuty(duty,bits),(1u<<SOC_LEDC_TIMER_BIT_WIDTH)-1));
+  ledc_ll_set_duty_start(hw,speed,channel);
+  if(speed==LEDC_LOW_SPEED_MODE)ledc_ll_ls_channel_update(hw,speed,channel);
   return true;
 }
+static void gpioWaveTick(void*){
+  static const uint8_t sine[]={
+    128,152,176,198,218,234,245,253,255,253,245,234,218,198,176,152,
+    128,103,79,57,37,21,10,2,0,2,10,21,37,57,79,103
+  };
+  if(xSemaphoreTake(gpioWaveLock,0)!=pdTRUE)return;
+  const uint64_t at=esp_timer_get_time();
+  for(unsigned i=0;i<gpioCount;i++){
+    const auto &plan=gpioOscillators[i];
+    if(!plan.tickUs||at<gpioWaveNext[i])continue;
+    const auto &pin=pinSettings[i];
+    const uint64_t frequency=gpioSignalFrequency(pin);
+    const uint64_t elapsed=((at%gpioPhasePeriod)*frequency)%gpioPhasePeriod;
+    unsigned duty;
+    if(pin.wave==WaveSquare){
+      const uint64_t high=pin.level*gpioPhasePeriod/255;
+      duty=elapsed<high?255:0;
+      const uint64_t edge=elapsed<high?high:gpioPhasePeriod;
+      gpioWaveNext[i]=at+max(uint64_t(plan.tickUs),(edge-elapsed)/frequency);
+    }else{
+      const unsigned phase=(elapsed*plan.samples/gpioPhasePeriod)*256/plan.samples;
+      const unsigned index=phase>>3,fraction=phase&7;
+      const unsigned sample=pin.wave==WaveSine?(sine[index]*(8-fraction)+sine[(index+1)&31]*fraction+4)/8:
+        pin.wave==WaveTriangle?(phase<128?2*phase:511-2*phase):phase;
+      duty=(sample*pin.level+127)/255;
+      gpioWaveNext[i]=at+plan.tickUs-gpioMinimumTick()/2;
+    }
+    if(duty!=gpioLastDuty[i].load()&&gpioWriteDuty(i,duty))gpioLastDuty[i].store(duty);
+  }
+  xSemaphoreGive(gpioWaveLock);
+}
+static bool gpioPrepareWaveTimer(){
+  if(!gpioWaveLock)gpioWaveLock=xSemaphoreCreateMutex();
+  if(!gpioWaveLock)return false;
+  if(gpioWaveTimer)return true;
+  esp_timer_create_args_t args{};args.callback=gpioWaveTick;args.name="gpio-wave";args.skip_unhandled_events=true;
+  return esp_timer_create(&args,&gpioWaveTimer)==ESP_OK;
+}
+static void gpioScheduleWaves(){
+  if(!gpioWaveTimer)return;
+  uint32_t interval=0;
+  for(unsigned i=0;i<gpioCount;i++){
+    const auto &plan=gpioOscillators[i];
+    if(!plan.tickUs)continue;
+    interval=interval?min(plan.tickUs,interval):plan.tickUs;
+  }
+  static unsigned previous=0;
+  if(interval==previous)return;
+  if(previous)esp_timer_stop(gpioWaveTimer);
+  previous=interval&&esp_timer_start_periodic(gpioWaveTimer,interval)==ESP_OK?interval:0;
+}
+static void gpioReleasePwm(unsigned i){
+  if(!gpioChannels[i])return;
+  ledc_stop(gpioSpeed(i),gpioChannel(i),0);
+  esp_rom_gpio_connect_out_signal(gpioPins[i],SIG_GPIO_OUT_IDX,false,false);
+  gpioChannels[i]=0;
+}
+static bool gpioAttachPwmIn(unsigned i,const Oscillator &plan,ledc_mode_t speed){
+  unsigned channels=0,timers=0,timer=LEDC_TIMER_MAX;
+  for(unsigned j=0;j<gpioCount;j++){
+    if(j==i||!gpioChannels[j]||gpioSpeed(j)!=speed)continue;
+    channels|=1u<<gpioChannel(j);
+    timers|=1u<<gpioTimers[j];
+    const auto &active=gpioOscillators[j];
+    if(active.bits==plan.bits&&active.divider==plan.divider)timer=gpioTimers[j];
+  }
+  unsigned channel=0;
+  while(channel<SOC_LEDC_CHANNEL_NUM&&(channels&(1u<<channel)))++channel;
+  if(channel==SOC_LEDC_CHANNEL_NUM)return false;
+  if(timer==LEDC_TIMER_MAX){
+    timer=0;
+    while(timer<LEDC_TIMER_MAX&&(timers&(1u<<timer)))++timer;
+    if(timer==LEDC_TIMER_MAX)return false;
+    ledc_timer_config_t cfg{};
+    cfg.speed_mode=speed;cfg.timer_num=(ledc_timer_t)timer;
+    cfg.duty_resolution=(ledc_timer_bit_t)plan.bits;cfg.clk_cfg=gpioLedcClock;
+    cfg.freq_hz=gpioClockHz>>plan.bits;
+    if(ledc_timer_config(&cfg)!=ESP_OK)return false;
+    auto *hw=LEDC_LL_GET_HW();
+    ledc_ll_set_clock_divider(hw,cfg.speed_mode,cfg.timer_num,plan.divider);
+    if(speed==LEDC_LOW_SPEED_MODE)ledc_ll_ls_timer_update(hw,speed,cfg.timer_num);
+  }
+  ledc_channel_config_t cfg{};
+  cfg.gpio_num=gpioPins[i];cfg.speed_mode=speed;cfg.timer_sel=(ledc_timer_t)timer;
+  cfg.channel=(ledc_channel_t)channel;
+  if(ledc_channel_config(&cfg)!=ESP_OK)return false;
+  gpioChannels[i]=channel+1+speed*SOC_LEDC_CHANNEL_NUM;gpioTimers[i]=timer;
+  return true;
+}
+static bool gpioAttachPwm(unsigned i,const Oscillator &plan){
+  if(gpioAttachPwmIn(i,plan,LEDC_LOW_SPEED_MODE))return true;
+#if SOC_LEDC_SUPPORT_HS_MODE
+  return gpioAttachPwmIn(i,plan,LEDC_HIGH_SPEED_MODE);
+#else
+  return false;
+#endif
+}
+static bool gpioDrive(unsigned i,const PinSetting &next,const Oscillator &plan){
+  const auto pin=(gpio_num_t)gpioPins[i];
+  const auto &old=gpioOscillators[i];
+  if(plan.divider){
+    if(gpioChannels[i]&&old.divider==plan.divider&&old.bits==plan.bits)return true;
+    gpioReleasePwm(i);
+    return gpioAttachPwm(i,plan);
+  }
+  gpioReleasePwm(i);
+  if(gpioOutput(next.mode)&&gpio_set_level(pin,next.mode==PinPWM?next.level==255:next.level)!=ESP_OK)return false;
+  const uint8_t mode=next.mode==PinPWM?(uint8_t)PinOut:next.mode;
+  return gpioDigitalConfig(pin,mode);
+}
 static bool gpioApply(unsigned i,const PinSetting &next){
-  if(gpioTimed(next)&&!gpioStartWaveTimer())return false;
+  const Oscillator plan=gpioPlan(next);
+  if(next.mode==PinPWM&&!plan.bits)return false;
+  if(plan.tickUs&&!gpioPrepareWaveTimer())return false;
   if(gpioWaveLock)xSemaphoreTake(gpioWaveLock,portMAX_DELAY);
-  bool ok=gpioDrive(i,next);
-  if(ok){pinSettings[i]=next;gpioLastDuty[i]=-1;}
+  const auto current=pinSettings[i];
+  const auto old=gpioOscillators[i];
+  bool ok=gpioDrive(i,next,plan);
+  if(ok){
+    gpioOscillators[i]=plan;
+    if(plan.divider&&!plan.tickUs)ok=gpioWriteDuty(i,next.level);
+  }
+  if(ok){
+    pinSettings[i]=next;
+  }else{
+    if(!gpioDrive(i,current,old)){
+      gpioReleasePwm(i);gpioDigitalConfig((gpio_num_t)gpioPins[i],PinOff);
+      pinSettings[i]={};gpioOscillators[i]={};
+    }else{
+      gpioOscillators[i]=old;
+      if(old.divider&&!old.tickUs)gpioWriteDuty(i,current.level);
+    }
+  }
+  gpioWaveNext[i]=0;gpioLastDuty[i].store(-1);
   if(gpioWaveLock)xSemaphoreGive(gpioWaveLock);
-  if(gpioWaveTimer&&esp_timer_is_active(gpioWaveTimer)&&
-     std::none_of(pinSettings,pinSettings+gpioCount,gpioTimed))esp_timer_stop(gpioWaveTimer);
+  if(gpioOscillators[i].tickUs)gpioWaveTick(nullptr);
+  gpioScheduleWaves();
   return ok;
 }
 static bool gpioApplySet(const PinSetting *pins){
   // Release channels before enabling other pins from the saved profile.
   for(unsigned i=0;i<gpioCount;i++)if(pinSettings[i].mode==PinPWM&&
-     (!pins||pins[i].mode!=PinPWM||gpioPwmFrequency(pinSettings[i])!=gpioPwmFrequency(pins[i])))
+     (!pins||pins[i].mode!=PinPWM||pinSettings[i].wave!=pins[i].wave||
+      gpioSignalFrequency(pinSettings[i])!=gpioSignalFrequency(pins[i])))
     if(!gpioApply(i,pins&&pins[i].mode!=PinPWM?pins[i]:PinSetting{}))return false;
   for(unsigned i=0;i<gpioCount;i++)if(!gpioApply(i,pins?pins[i]:PinSetting{}))return false;
   return true;
@@ -2319,13 +2478,23 @@ static void gpioLoad(){
   const size_t stored=prefs.getBytesLength(gpioProfileKey);
   if(stored!=sizeof saved||prefs.getBytes(gpioProfileKey,&saved,sizeof saved)!=sizeof saved){
     if(stored)return;
-    if(prefs.getBytesLength("gpio-v2")==sizeof saved&&
-       prefs.getBytes("gpio-v2",&saved,sizeof saved)==sizeof saved&&saved.version==2){
-      for(auto &profile:saved.entries)for(auto &pin:profile.pins){
-        if(pin.milliHz>UINT32_MAX/1000)return;
-        pin.milliHz*=1000;
+    struct OldPin { uint8_t mode,level; char label[17]; uint8_t wave; uint32_t frequency; };
+    struct OldStore { uint32_t version; uint8_t boot; struct { char name[16]; OldPin pins[gpioCount]; } entries[gpioProfiles]; };
+    OldStore old{};
+    const char *key=prefs.getBytesLength("gpio-v3")?"gpio-v3":"gpio-v2";
+    if(prefs.getBytesLength(key)==sizeof old&&prefs.getBytes(key,&old,sizeof old)==sizeof old&&
+       (old.version==2||old.version==3)){
+      saved.version=4;saved.boot=old.boot;
+      for(unsigned j=0;j<gpioProfiles;j++){
+        memcpy(saved.entries[j].name,old.entries[j].name,sizeof old.entries[j].name);
+        for(unsigned i=0;i<gpioCount;i++){
+          const auto &from=old.entries[j].pins[i];
+          auto &to=saved.entries[j].pins[i];
+          to.mode=from.mode;to.level=from.level;to.wave=from.wave;
+          memcpy(to.label,from.label,sizeof to.label);
+          to.milliHz=uint64_t(from.frequency)*(old.version==2?1000:1);
+        }
       }
-      saved.version=3;
     }else{
 #if defined(ARDUINO_XIAO_ESP32C6)
     struct LegacyPin { uint8_t mode,level; char label[17]; };
@@ -2333,7 +2502,7 @@ static void gpioLoad(){
     LegacyStore legacy{};
     if(prefs.getBytesLength("gpio-v1")!=sizeof legacy||
        prefs.getBytes("gpio-v1",&legacy,sizeof legacy)!=sizeof legacy||legacy.version!=1)return;
-    saved={};saved.version=3;saved.boot=legacy.boot;
+    saved={};saved.version=4;saved.boot=legacy.boot;
     for(unsigned slot=0;slot<gpioProfiles;slot++){
       auto &dst=saved.entries[slot];const auto &src=legacy.entries[slot];
       memcpy(dst.name,src.name,sizeof dst.name);
@@ -2347,14 +2516,14 @@ static void gpioLoad(){
 #endif
     }
   }
-  if(saved.version!=3||saved.boot>gpioProfiles)return;
+  if(saved.version!=4||saved.boot>gpioProfiles)return;
   for(const auto &profile:saved.entries){
     if(!profile.name[0])continue;
     if(!gpioText(profile.name,sizeof profile.name,true))return;
     for(unsigned i=0;i<gpioCount;i++){
       const auto &pin=profile.pins[i];
       if(!gpioModeAllowed(i,pin.mode)||(pin.mode!=PinPWM&&pin.level>1)||pin.wave>WaveSaw||
-         (gpioTimed(pin)&&gpioSignalFrequency(pin)>gpioTimedMax)||
+         (pin.mode==PinPWM&&gpioSignalFrequency(pin)>gpioMaxFrequency(pin.wave))||
          !gpioText(pin.label,sizeof pin.label,false))return;
     }
   }
@@ -2759,7 +2928,13 @@ static const char *gpioBusCommand(unsigned b,JsonObjectConst req,JsonObject out)
 static int gpioValue(unsigned i){
   const auto mode=pinSettings[i].mode;
   if(mode==PinOff)return -1;
-  if(mode==PinPWM)return gpioTimed(pinSettings[i])?pinSettings[i].level:min(255u,(unsigned)ledcRead(gpioPins[i]));
+  if(mode==PinPWM){
+    const auto &plan=gpioOscillators[i];
+    if(plan.tickUs||!gpioChannels[i])return pinSettings[i].level;
+    const uint32_t grains=1u<<plan.bits;
+    const uint32_t raw=ledc_get_duty(gpioSpeed(i),gpioChannel(i));
+    return min<uint32_t>(255,(raw*255+grains/2)/grains);
+  }
   if(mode==PinAnalog){
     if(!gpioADC){
       adc_oneshot_unit_init_cfg_t unit{};unit.unit_id=ADC_UNIT_1;
@@ -2773,7 +2948,7 @@ static int gpioValue(unsigned i){
   }
   return gpio_get_level((gpio_num_t)gpioPins[i]);
 }
-static void gpioPin(unsigned i,JsonObject out){
+static void gpioPin(unsigned i,JsonObject out,bool timing){
   char pad[7];out["pin"]=String(gpioPad(i,pad));
   out["gpio"]=gpioPins[i];
   out["mode"]=gpioPinMode(i);
@@ -2783,7 +2958,19 @@ static void gpioPin(unsigned i,JsonObject out){
   if(gpioOutput(pinSettings[i].mode))out["level"]=pinSettings[i].level;
   if(pinSettings[i].mode==PinPWM){
     out["frequencyHz"]=gpioSignalFrequency(pinSettings[i])/1000.0;out["waveform"]=gpioWaves[pinSettings[i].wave];
-    if(gpioTimed(pinSettings[i]))out["duty"]=min(255u,(unsigned)ledcRead(gpioPins[i]));
+    const auto &plan=gpioOscillators[i];
+    if(plan.tickUs)out["duty"]=max(0,gpioLastDuty[i].load());
+    if(timing){
+      out["maxFrequencyHz"]=gpioMaxFrequency(pinSettings[i].wave)/1000.0;
+      out["resolutionBits"]=plan.bits;
+      if(plan.samples)out["samplesPerCycle"]=plan.samples;
+      if(!plan.tickUs&&plan.divider){
+        uint32_t divider;
+        ledc_ll_get_clock_divider(LEDC_LL_GET_HW(),gpioSpeed(i),(ledc_timer_t)gpioTimers[i],&divider);
+        if(divider)out["actualFrequencyHz"]=
+          (gpioClockHz*double(gpioDividerUnit))/(uint64_t(1u<<plan.bits)*divider);
+      }
+    }
   }
   if(gpioAnalogChannel(i)>=0)out["adc"]=true;
   if(gpioReserved(i))out["reserved"]=true;
@@ -2847,7 +3034,7 @@ static const char *gpioCommand(JsonObjectConst req,JsonObject out){
     const unsigned end=min(start+12,gpioCount);
     out["board"]=ARDUINO_BOARD;out["chip"]=ESP.getChipModel();
     JsonArray pins=out["pins"].to<JsonArray>();
-    for(unsigned i=start;i<end;i++)gpioPin(i,pins.add<JsonObject>());
+    for(unsigned i=start;i<end;i++)gpioPin(i,pins.add<JsonObject>(),false);
     if(end<gpioCount)out["next"]=end;
     return nullptr;
   }
@@ -2859,7 +3046,7 @@ static const char *gpioCommand(JsonObjectConst req,JsonObject out){
   int i=gpioLookup(req["pin"]);
   if(i<0)return "Unknown pin. Run pinmap for this board.";
   if(gpioBusForPin(i)>=0){
-    if(!strcmp(op,"read")){gpioPin(i,out);return nullptr;}
+    if(!strcmp(op,"read")){gpioPin(i,out,true);return nullptr;}
     if(strcmp(op,"label"))return "Pin belongs to an active bus";
   }
   PinSetting setting=pinSettings[i];
@@ -2885,10 +3072,14 @@ static const char *gpioCommand(JsonObjectConst req,JsonObject out){
     const char *wave=req["waveform"]|"";
     unsigned w=0;while(w<=WaveSaw&&strcmp(wave,gpioWaves[w]))w++;
     if(w>WaveSaw)return "Choose square, sine, triangle, or saw";
-    uint32_t frequency=req["frequencyHz"].is<double>()?gpioParseFrequency(req["frequencyHz"].as<double>()):0;
+    uint64_t frequency=req["frequencyHz"].is<double>()?gpioParseFrequency(req["frequencyHz"].as<double>()):0;
     if(!frequency)return "Use a frequency of at least 0.001 Hz";
-    if((w!=WaveSquare||frequency%1000)&&frequency>gpioTimedMax)
-      return "Use 0.001-100 Hz for shaped waves or fractional square waves";
+    if(frequency>gpioMaxFrequency(w)){
+      static char error[85];
+      char hz[16];snprintf(error,sizeof error,"Maximum %s frequency on this board is %s Hz",
+        gpioWaves[w],gpioFormatFrequency(gpioMaxFrequency(w),hz));
+      return error;
+    }
     if(setting.mode!=PinPWM)setting.level=255;
     setting.mode=PinPWM;setting.wave=w;setting.milliHz=frequency;
   }else if(!strcmp(op,"write")){
@@ -2901,7 +3092,7 @@ static const char *gpioCommand(JsonObjectConst req,JsonObject out){
     setting.level=req["value"].as<int>();
   }
   if(strcmp(op,"read")&&!gpioApply(i,setting))return "Could not configure pin or allocate a PWM channel";
-  gpioPin(i,out);return nullptr;
+  gpioPin(i,out,true);return nullptr;
 }
 static const char *peripheralRequest(Peer &p, JsonObjectConst req, JsonObject out) {
   return req["op"] == "peripheral" ? peripheralCommand(p,req,out) : gpioCommand(req,out);
@@ -3085,6 +3276,16 @@ static void gpioConsole(Peer &p,char *args){
         result["gpio"].as<unsigned>(),result["waveform"].as<const char *>(),
         gpioFormatFrequency(gpioParseFrequency(result["frequencyHz"].as<double>()),frequency),
         result["level"].as<unsigned>(),result["label"].as<const char *>());
+      if(!output(p,line))return;
+      const auto measured=gpioParseFrequency(result["actualFrequencyHz"].as<double>());
+      char clock[16],limit[16];
+      const auto maxHz=gpioParseFrequency(result["maxFrequencyHz"].as<double>());
+      if(measured)
+        snprintf(line,sizeof line,"  %s Hz from divider, %u-bit duty, max %s Hz\r\n",
+          gpioFormatFrequency(measured,clock),result["resolutionBits"].as<unsigned>(),gpioFormatFrequency(maxHz,limit));
+      else
+        snprintf(line,sizeof line,"  %u samples/cycle, %u-bit duty, max %s Hz\r\n",
+          result["samplesPerCycle"].as<unsigned>(),result["resolutionBits"].as<unsigned>(),gpioFormatFrequency(maxHz,limit));
     }
     else
       snprintf(line,sizeof line,"%s (GPIO%u)  %s  %s  %s\r\n",result["pin"].as<const char *>(),
@@ -4871,7 +5072,7 @@ static void portalPinSamples(){
   char samples[3*gpioCount+1];
   const char digits[]="0123456789abcdef";
   for(unsigned i=0;i<gpioCount;i++){
-    const int sample=gpioTimed(pinSettings[i])?(int)min(255u,(unsigned)ledcRead(gpioPins[i])):gpioValue(i);
+    const int sample=gpioOscillators[i].tickUs?max(0,gpioLastDuty[i].load()):gpioValue(i);
     const unsigned value=sample&0xfff;
     // 4095 is a valid ADC reading, so use a different marker for unavailable pins.
     samples[3*i]=sample<0?'-':digits[value>>8];
