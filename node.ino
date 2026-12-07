@@ -1456,14 +1456,16 @@ static bool deriveIdentity(){
     &&hmac(root,sizeof(root),"pointblank-tty-relay-noise-v1",psk);
   uint8_t setupKey[32]{};
   ok=ok&&hmac(root,sizeof(root),"esp-tty-setup-wifi-v1",setupKey);
-  if(ok)apPassword=hex(setupKey,10);
+  if(ok){
+    apPassword=hex(setupKey,10);
+    apName="TTY-NODE-"+hex(setupKey+10,6);
+  }
   wipe(setupKey,sizeof setupKey);
   wipe(root,sizeof root);
   if(!ok){wipe(r,sizeof r);wipe(psk,sizeof psk);return false;}
   String reg=b64url(r,32), token=b64url(psk,32);
   String admission=digestHex("tty-relay-admission-v1:"+token), lookup=digestHex("tty-relay-lookup-v1:"+token);
   address=digestHex(reg);
-  apName="TTY-NODE-"+hex(mac,sizeof mac);
   wipe(r,sizeof r);
   if(apPassword.length()!=20||reg.length()!=43||token.length()!=43||address.length()!=64||
      admission.length()!=64||lookup.length()!=64||apName.length()!=21){

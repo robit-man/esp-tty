@@ -222,7 +222,7 @@ Use TTY's local stdio MCP server for direct structured access from an agent. It 
 
 ### First boot
 
-1. The node creates or loads its identity and starts a password-protected hotspot named `TTY-NODE-<factory MAC in lowercase hex>`. Its stable setup password is printed on the USB serial console at 115200 baud. Send `s` for status or `p` to reopen the hotspot.
+1. The node creates or loads its identity and starts a password-protected hotspot named `TTY-NODE-<device ID>`. Its stable setup password is printed on the USB serial console at 115200 baud. Send `s` for status or `p` to reopen the hotspot.
 2. Join that Wi-Fi from a phone or computer. Open the captive portal or browse to `http://192.168.4.1/`. If upgrading from the open hotspot, forget the old Wi-Fi entry before joining.
 3. Start using the local terminal immediately. The top-left arrow opens the live pin drawer. Open **Device settings** for the relay key, text size, and connection details.
 4. To connect the board to an upstream network, open **Wi-Fi setup**, scan or enter an SSID, and enter that network's password if required.
@@ -676,7 +676,7 @@ Serial commands at 115200 baud:
 
 **Validation status.** A physical v22 build joined its saved Wi-Fi and preserved its key. Chromium completed a Noise handshake and ran `/who` over NATS, STOMP, and an independent HTTPS mailbox with Pointblank DNS blocked. The HTTPS case used a compact CA bundle. The board rejected a trusted chain with a mismatched name and a certificate from an untrusted issuer, then connected to the approved HTTPS provider. Wi-Fi roaming, peer capacity, and physical tests for the remaining carriers are pending.
 
-With Arduino-ESP32 3.3.13, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,308,699 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The original test board kept its relay key and registered with the managed NATS route after the update. The five Dev Module targets and XIAO C3 and S3 compile on Arduino-ESP32 3.3.12.
+With Arduino-ESP32 3.3.13, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,308,693 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The original test board kept its relay key and registered with the managed NATS route after the update. The five Dev Module targets and XIAO C3 and S3 compile on Arduino-ESP32 3.3.12.
 
 Desktop Chromium and iPhone-emulated WebKit passed the local terminal tests on a fresh board with no saved upstream Wi-Fi. Earlier bus validation covered fractional oscillator profile recall, I²C empty scans and NACKs, SPI and UART internal loopbacks, and USB CDC binary data in both directions. I²C register access with an attached peripheral is pending.
 
