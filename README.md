@@ -128,24 +128,29 @@ The stock sketch embeds the 43 common roots generated from the ESP-IDF v5.5.1 ce
 
 ## GPIO console
 
-Connect in TTY with the node's existing relay key. Use `clear` to clear the terminal, `help` for commands, and `/history` to display saved chat. Text outside the commands is sent to chat. GPIO commands and their replies stay in your session.
+Connect in TTY with the node's existing relay key. Use `clear` to clear the terminal, `help` for commands and the board map, and `/history` to display saved chat. Up and Down recall the last eight console commands in the current connection. Text outside the commands is sent to chat. GPIO commands and their replies stay in your session.
 
 | Command | Action |
 | --- | --- |
+| `pinmap` | Show the selected Arduino board, chip model, and ASCII pin map |
+| `pinmap --live` | Show the same map with changing pin modes, values and waveforms |
 | `gpio list` | Show all available pads, modes, readings and labels |
 | `gpio watch [ms]` | Open a live ASCII table, sampled every 750 ms by default. Press Q, Enter or Ctrl-C to leave |
 | `gpio read PIN` | Read one pin |
-| `gpio mode PIN MODE [0|1]` | Configure `off`, `in`, `pullup`, `pulldown`, `out`, `open-drain`, or `analog` |
-| `gpio write PIN 0|1` | Drive an output. In open-drain mode, 1 releases the line |
+| `gpio mode PIN MODE [LEVEL]` | Configure `off`, `in`, `pullup`, `pulldown`, `out`, `open-drain`, `analog`, or `pwm` |
+| `gpio write PIN LEVEL` | Set digital level 0 or 1, or set PWM duty or waveform peak from 0 to 255. In open-drain mode, 1 releases the line |
+| `gpio osc PIN WAVE HZ [LEVEL]` | Apply a `square`, `sine`, `triangle`, or `saw` waveform and frequency |
 | `gpio label PIN [TEXT]` | Set a label of up to 16 printable ASCII characters. Omit the text to clear it |
 | `gpio profile list` | List saved profiles and the selected boot profile |
-| `gpio profile save NAME` | Store the current pin modes, output levels and labels in flash |
+| `gpio profile save NAME` | Store the current pin modes, output levels, waveforms, frequencies and labels in flash |
 | `gpio profile use NAME` | Apply a saved profile immediately |
 | `gpio profile boot NAME` | Apply this profile on future boots. Use `off` to disable auto-apply |
 | `gpio profile delete NAME` | Delete a saved profile |
 | `gpio reset` | Release the live pins and clear their labels while keeping saved profiles |
 
-Build for `XIAO_ESP32C6` to enable its pin map. Use D0–D10, their chip GPIO numbers, or `LED` for the active-low onboard LED. The XIAO pad mapping in D0–D10 order is GPIO 0, 1, 2, 21, 22, 23, 16, 17, 19, 20 and 18. The onboard LED is GPIO 15. D0–D2 also support raw 12-bit analog readings. `off` releases the pin and has no reading. USB, flash, RF and other board-reserved signals remain under board control. These are 3.3 V pins. [Seeed XIAO ESP32-C6 pinout](https://wiki.seeedstudio.com/xiao_esp32c6_getting_started/)
+The Arduino board selection determines the pin map. ESP-TTY displays it alongside the detected chip model. XIAO ESP32-C3, C6, and S3 show the physical header with USB at the top. ESP32, ESP32-C3, C6, S2, and S3 Dev Module targets show a logical map of chip GPIO numbers because header layouts vary. Use a board pad name or a chip GPIO number from the map. ADC1-capable pins support raw 12-bit readings. USB, flash, RF, boot, and other board-reserved signals stay under board control. These are 3.3 V pins. [XIAO ESP32-C6 pinout](https://wiki.seeedstudio.com/xiao_esp32c6_getting_started/) · [ESP32 GPIO capabilities](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/peripherals/gpio.html)
+
+`gpio mode LED pwm 128` sets a 1 kHz square wave on a newly configured PWM pin. `gpio osc LED square 500 128` sets 500 Hz and about 50% high duty. A higher level spends more time with an active-low LED off. `gpio osc D1 sine 10 200` sets a 10 Hz PWM envelope with peak level 200. Sine, triangle, and saw use a 31.25 kHz carrier and support 1–100 Hz envelopes. Use a low-pass filter to recover the analog envelope. Concurrent PWM outputs depend on the chip's LEDC channels and available timers. [Espressif LEDC](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/ledc.html)
 
 The watch view updates when readings or pin configuration change. Use another terminal or MCP client to make changes while the watch is open. Profiles persist in NVS, with four slots per node. Save explicitly to persist an edit. The default boot leaves GPIOs released.
 
@@ -158,7 +163,9 @@ Use a Noise control frame with JSON `{"type":"hello","v":1,"user":"gpio-agent","
 {"type":"gpio-result","v":1,"id":1,"pin":"D0","gpio":0,"mode":"out","label":"","value":0,"level":0,"adc":true,"ok":true}
 ```
 
-Every request has a nonzero unsigned 32-bit `id`. Each reply echoes that ID and carries `ok`, or `ok:false` with an `error`. Supported operations are `list`, `read`, `mode`, `write`, `label`, `reset`, `profiles`, `profile-save`, `profile-use`, `profile-delete` and `profile-boot`. Profile operations use `name`. `list` returns a `pins` array. A pin result uses `value` for the sensed reading and `level` for the requested output drive. Access follows the node's existing relay key and room password policy.
+Every request has a nonzero unsigned 32-bit `id`. Each reply echoes that ID and carries `ok`, or `ok:false` with an `error`. Supported operations are `list`, `read`, `mode`, `write`, `osc`, `label`, `reset`, `profiles`, `profile-save`, `profile-use`, `profile-delete` and `profile-boot`. Profile operations use `name`. `list` returns `board`, `chip`, and `pins`. If it also returns a `next` offset, send that offset as `start` in another `list` request. Access follows the node's existing relay key and room password policy.
+
+An oscillator request uses `waveform`, `frequencyHz`, and optional `value`. PWM pin results include the configured `waveform`, `frequencyHz`, and output `level`. `value` is the duty readback for square PWM and the configured peak level for other waveforms. Shaped waveform results also expose the instantaneous hardware `duty`.
 
 Use TTY's local stdio MCP server for direct structured access from an agent. It uses the same encrypted protocol, so the node needs only its normal outbound broker connection. [Set up GPIO MCP](https://github.com/robit-man/tty#esp-tty-gpio-mcp)
 
@@ -635,7 +642,7 @@ Serial commands at 115200 baud:
 
 **Validation status.** A physical v22 build joined its saved Wi-Fi and preserved its key. Chromium completed a Noise handshake and ran `/who` over NATS, STOMP, and an independent HTTPS mailbox with Pointblank DNS blocked. The HTTPS case used a compact CA bundle. The board rejected a trusted chain with a mismatched name and a certificate from an untrusted issuer, then connected to the approved HTTPS provider. Wi-Fi roaming, peer capacity, and physical tests for the remaining carriers are pending.
 
-With Arduino-ESP32 3.3.13, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock GPIO sketch uses **1,275,831 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The physical board kept its relay key and registered directly with the managed NATS endpoint after retrying via ECDHE-RSA. Chromium connected from the live TTY page and displayed GPIO changes made through the stdio MCP server. The hardware tests also verified ADC readings, reserved-pin rejection, labels, and profile save and recall. A boot check confirmed that the saved profile restored the LED mode, level, and label after reflash. The compressed setup page lives in program flash and expands on a setup request.
+With Arduino-ESP32 3.3.13, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,293,197 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The flashed board kept its relay key and registered directly with the managed NATS endpoint. The live Chromium and stdio MCP tests verified LEDC duty readback, changing hardware duty for a shaped waveform, saved waveform and frequency, pin maps, and command recall. The five Dev Module targets and XIAO C3 and S3 also compile on Arduino-ESP32 3.3.12. The physical tests used the XIAO C6.
 
 A generated registry enabling every native route family used **1,304,554 bytes** with the SDK CA bundle and **1,236,098 bytes** with a 528-byte test bundle containing two roots. Both builds use the same stock partition table. HTTPS polling uses the mailbox's length-delimited binary protocol over a verified TLS connection. It bounds header and response sizes and keeps a connection open when the mailbox allows it.
 

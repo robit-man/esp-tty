@@ -23,6 +23,7 @@
 #define TTY_TEXT 0 // generator enables for STOMP or Centrifugo
 #define TTY_HTTP 0 // generator enables only for configured HTTPS routes
 #include <WiFi.h>
+#include <algorithm>
 #if TTY_HTTP
 #include <WiFiClientSecure.h>
 #endif
@@ -33,6 +34,7 @@
 #include <esp_wifi.h>
 #include <esp_mac.h>
 #include <esp_netif.h>
+#include <esp_timer.h>
 #include <esp_crt_bundle.h>
 #include <driver/gpio.h>
 #include <esp_adc/adc_oneshot.h>
@@ -94,8 +96,8 @@ static bool wire(Peer &p,const uint8_t *data,size_t n);
 static bool secure(Peer &p,uint8_t type,const char *s,size_t n);
 static bool output(Peer &p,const char *s);
 static bool control(Peer &p,const char *s);
-static void gpioApply(unsigned i,const PinSetting &next);
-static void gpioApplyProfile(const PinSetting *pins);
+static bool gpioApply(unsigned i,const PinSetting &next);
+static bool gpioApplyProfile(const PinSetting *pins);
 static bool gpioSave(const PinStore &next);
 static uint32_t checksum(const Record &r);
 static bool persist(const char *s);
@@ -202,6 +204,7 @@ static size_t brokerUsed=0;
 static uint8_t brokerInput[4096];
 static const char *OLD="/chat.old", *LOG="/chat.log";
 static constexpr unsigned PEERS=32, LINE=205, RECORDS=256, REPLAY=32, FRAME=2048;
+static constexpr unsigned COMMANDS=8;
 static constexpr size_t HEAP_RESERVE=48*1024, LARGE_BLOCK_RESERVE=16*1024;
 static constexpr uint32_t ROSTER_DELAY=5000;
 static constexpr uint32_t ITER=100000, CFG_MAGIC=0x54545931;
@@ -1353,11 +1356,13 @@ static bool commitProfile(const Config &c);
 static bool persistProfiles(const ProfileStore &next);
 struct Peer {
   char id[33], name[25], line[LINE+1];
+  char *commands[COMMANDS], draft[LINE+1];
+  uint8_t commandCount, commandIndex;
   uint8_t rx[32], tx[32], stage, failures;
   uint32_t ri, ti, last, lastPost, received, joined;
   uint32_t gpioNext, gpioViewHash;
   uint16_t used, gpioInterval; uint8_t escape;
-  bool cr, overflow, gpioClient;
+  bool cr, overflow, gpioClient, pinmapView;
 };
 struct Record { uint32_t checksum; uint16_t len; char text[250]; };
 static_assert(sizeof(Record)==256,"record layout");
@@ -1727,6 +1732,7 @@ static bool noise(Peer &p,const uint8_t *msg,uint8_t reply[48]){
 // All socket callbacks and filesystem writes run on Arduino's loop task.
 static void drop(Peer &p,bool notify){
   if(p.stage==4)rosterDirty=true;
+  for(auto *command:p.commands)free(command);
   char id[33];memcpy(id,p.id,sizeof id);wipe(&p,sizeof p);
   if(notify&&id[0]&&ws.isConnected()){
     if(ROUTES[routeIndex].kind==RELAY_ROUTE){String s="{\"type\":\"close\",\"id\":\""+String(id)+"\"}";ws.sendTXT(s);}
@@ -1772,23 +1778,49 @@ static bool secure(Peer &p,uint8_t type,const char *s,size_t n){
 static bool output(Peer &p,const char *s){if(!secure(p,1,s,strlen(s))){drop(p);return false;}return true;}
 static bool control(Peer &p,const char *s){if(!secure(p,0,s,strlen(s))){drop(p);return false;}return true;}
 
-// XIAO ESP32-C6 header order, followed by the active-low onboard LED.
-// Leave flash, USB, radio switching, and boot circuitry under board control.
-static constexpr uint8_t gpioPins[]={0,1,2,21,22,23,16,17,19,20,18,15};
-static constexpr unsigned gpioCount=sizeof gpioPins, gpioProfiles=4;
-#ifdef ARDUINO_XIAO_ESP32C6
-static constexpr bool gpioSupported=true;
-#else
-static constexpr bool gpioSupported=false;
+// Use the selected Arduino variant. Generic Dev Module targets identify a
+// conservative GPIO set, since their physical headers and LEDs vary.
+#if defined(ARDUINO_XIAO_ESP32C3) || defined(ARDUINO_XIAO_ESP32C6) || defined(ARDUINO_XIAO_ESP32S3)
+static constexpr bool gpioXiao=true;
+static constexpr uint8_t gpioPins[]={D0,D1,D2,D3,D4,D5,D6,D7,D8,D9,D10
+#ifdef LED_BUILTIN
+  ,LED_BUILTIN
 #endif
-enum GPIOMode : uint8_t { PinOff, PinIn, PinUp, PinDown, PinOut, PinDrain, PinAnalog };
-static const char *const gpioModes[]={"off","in","pullup","pulldown","out","open-drain","analog"};
-struct PinSetting { uint8_t mode, level; char label[17]; };
+};
+#else
+static constexpr bool gpioXiao=false;
+#if defined(ARDUINO_ESP32_DEV)
+static constexpr uint8_t gpioPins[]={4,13,14,18,19,21,22,23,25,26,27,32,33,34,35,36,39};
+#elif defined(ARDUINO_ESP32C3_DEV)
+static constexpr uint8_t gpioPins[]={0,1,3,4,5,6,7,10};
+#elif defined(ARDUINO_ESP32C6_DEV)
+static constexpr uint8_t gpioPins[]={0,1,2,6,7,10,11,18,19,20,21,22,23};
+#elif defined(ARDUINO_ESP32S2_DEV)
+static constexpr uint8_t gpioPins[]={1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,21,38};
+#elif defined(ARDUINO_ESP32S3_DEV)
+static constexpr uint8_t gpioPins[]={1,2,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,21,47};
+#else
+static constexpr uint8_t gpioPins[]={255};
+#endif
+#endif
+static constexpr bool gpioSupported=gpioPins[0]!=255;
+static constexpr unsigned gpioCount=sizeof gpioPins, gpioProfiles=4;
+static constexpr unsigned gpioPwmHz=1000, gpioCarrierHz=31250, gpioWaveTickUs=250;
+enum GPIOMode : uint8_t { PinOff, PinIn, PinUp, PinDown, PinOut, PinDrain, PinAnalog, PinPWM };
+static const char *const gpioModes[]={"off","in","pullup","pulldown","out","open-drain","analog","pwm"};
+enum GPIOWave : uint8_t { WaveSquare, WaveSine, WaveTriangle, WaveSaw };
+static const char *const gpioWaves[]={"square","sine","triangle","saw"};
+static_assert(gpioCount*60+100<FRAME,"GPIO table must fit an encrypted terminal frame");
+static const char gpioProfileKey[]="gpio-v2";
+struct PinSetting { uint8_t mode, level; char label[17]; uint8_t wave; uint32_t hz; };
 struct PinProfile { char name[16]; PinSetting pins[gpioCount]; };
 struct PinStore { uint32_t version; uint8_t boot; PinProfile entries[gpioProfiles]; };
-static PinStore pinStore{1};
+static PinStore pinStore{2};
 static PinSetting pinSettings[gpioCount]{};
 static adc_oneshot_unit_handle_t gpioADC=nullptr;
+static SemaphoreHandle_t gpioWaveLock=nullptr;
+static esp_timer_handle_t gpioWaveTimer=nullptr;
+static int16_t gpioLastDuty[gpioCount]{};
 
 static bool gpioText(const char *s,size_t limit,bool name){
   size_t n=strnlen(s,limit);
@@ -1799,50 +1831,167 @@ static bool gpioText(const char *s,size_t limit,bool name){
   }
   return true;
 }
-static bool gpioOutput(uint8_t mode){return mode==PinOut||mode==PinDrain;}
-static void gpioApply(unsigned i,const PinSetting &next){
-  gpio_num_t pin=(gpio_num_t)gpioPins[i];
-  if(gpioOutput(next.mode))gpio_set_level(pin,next.level);
-  if(next.mode!=pinSettings[i].mode){
-    gpio_config_t cfg{};
-    cfg.pin_bit_mask=1ULL<<pin;
-    cfg.mode=next.mode==PinOut?GPIO_MODE_INPUT_OUTPUT:next.mode==PinDrain?GPIO_MODE_INPUT_OUTPUT_OD:
-      next.mode==PinOff||next.mode==PinAnalog?GPIO_MODE_DISABLE:GPIO_MODE_INPUT;
-    cfg.pull_up_en=next.mode==PinUp?GPIO_PULLUP_ENABLE:GPIO_PULLUP_DISABLE;
-    cfg.pull_down_en=next.mode==PinDown?GPIO_PULLDOWN_ENABLE:GPIO_PULLDOWN_DISABLE;
-    gpio_config(&cfg);
-  }
-  pinSettings[i]=next;
+static bool gpioReserved(unsigned i){
+#if !defined(ARDUINO_USB_CDC_ON_BOOT) || !ARDUINO_USB_CDC_ON_BOOT
+  if(gpioXiao&&(i==6||i==7))return true;
+#endif
+#if defined(ARDUINO_XIAO_ESP32C3)
+  return i==0||i==8||i==9;
+#elif defined(ARDUINO_XIAO_ESP32S3)
+  return i==2;
+#else
+  return false;
+#endif
 }
-static void gpioApplyProfile(const PinSetting *pins){
-  for(unsigned i=0;i<gpioCount;i++)gpioApply(i,pins?pins[i]:PinSetting{});
+static int gpioAnalogChannel(unsigned i){
+  adc_unit_t unit;adc_channel_t channel;
+  return !gpioReserved(i)&&adc_oneshot_io_to_channel(gpioPins[i],&unit,&channel)==ESP_OK&&unit==ADC_UNIT_1?channel:-1;
+}
+static bool gpioOutput(uint8_t mode){return mode==PinOut||mode==PinDrain||mode==PinPWM;}
+static bool gpioModeAllowed(unsigned i,unsigned mode){
+  if(mode==PinOff)return true;
+  if(mode>PinPWM||gpioReserved(i))return false;
+  if(mode==PinAnalog)return gpioAnalogChannel(i)>=0;
+  return mode==PinIn||GPIO_IS_VALID_OUTPUT_GPIO(gpioPins[i]);
+}
+static unsigned gpioSignalHz(const PinSetting &pin){return pin.hz?pin.hz:gpioPwmHz;}
+static bool gpioShaped(const PinSetting &pin){return pin.mode==PinPWM&&pin.wave!=WaveSquare;}
+static unsigned gpioPwmFrequency(const PinSetting &pin){return gpioShaped(pin)?gpioCarrierHz:gpioSignalHz(pin);}
+static void gpioWaveTick(void*){
+  static const uint8_t sine[]={
+    128,152,176,198,218,234,245,253,255,253,245,234,218,198,176,152,
+    128,103,79,57,37,21,10,2,0,2,10,21,37,57,79,103
+  };
+  if(xSemaphoreTake(gpioWaveLock,0)!=pdTRUE)return;
+  const uint64_t at=esp_timer_get_time();
+  for(unsigned i=0;i<gpioCount;i++){
+    const auto &pin=pinSettings[i];
+    if(!gpioShaped(pin))continue;
+    const unsigned phase=((at*gpioSignalHz(pin))%1000000)*256/1000000;
+    const unsigned sample=pin.wave==WaveSine?sine[phase>>3]:
+      pin.wave==WaveTriangle?(phase<128?2*phase:511-2*phase):phase;
+    const int duty=(sample*pin.level+127)/255;
+    if(duty!=gpioLastDuty[i]&&ledcWrite(gpioPins[i],duty))gpioLastDuty[i]=duty;
+  }
+  xSemaphoreGive(gpioWaveLock);
+}
+static bool gpioStartWaveTimer(){
+  if(!gpioWaveLock)gpioWaveLock=xSemaphoreCreateMutex();
+  if(!gpioWaveLock)return false;
+  if(!gpioWaveTimer){
+    esp_timer_create_args_t args{};args.callback=gpioWaveTick;args.name="gpio-wave";args.skip_unhandled_events=true;
+    if(esp_timer_create(&args,&gpioWaveTimer)!=ESP_OK)return false;
+  }
+  return esp_timer_is_active(gpioWaveTimer)||esp_timer_start_periodic(gpioWaveTimer,gpioWaveTickUs)==ESP_OK;
+}
+static bool gpioDigitalConfig(gpio_num_t pin,uint8_t mode){
+  gpio_config_t cfg{};
+  cfg.pin_bit_mask=1ULL<<pin;
+  cfg.mode=mode==PinOut?GPIO_MODE_INPUT_OUTPUT:mode==PinDrain?GPIO_MODE_INPUT_OUTPUT_OD:
+    mode==PinOff||mode==PinAnalog?GPIO_MODE_DISABLE:GPIO_MODE_INPUT;
+  cfg.pull_up_en=mode==PinUp?GPIO_PULLUP_ENABLE:GPIO_PULLUP_DISABLE;
+  cfg.pull_down_en=mode==PinDown?GPIO_PULLDOWN_ENABLE:GPIO_PULLDOWN_DISABLE;
+  return gpio_config(&cfg)==ESP_OK;
+}
+static bool gpioDrive(unsigned i,const PinSetting &next){
+  gpio_num_t pin=(gpio_num_t)gpioPins[i];
+  const auto &current=pinSettings[i];
+  if(next.mode==PinPWM){
+    const bool attach=current.mode!=PinPWM||gpioPwmFrequency(current)!=gpioPwmFrequency(next);
+    if(attach&&current.mode==PinPWM&&!ledcDetach(pin))return false;
+    if((!attach||ledcAttach(pin,gpioPwmFrequency(next),8))&&
+       (gpioShaped(next)||ledcWrite(pin,next.level)))return true;
+    if(attach){
+      ledcDetach(pin);
+      if(current.mode==PinPWM){
+        if(ledcAttach(pin,gpioPwmFrequency(current),8)){
+          if(!gpioShaped(current))ledcWrite(pin,current.level);
+          gpioLastDuty[i]=-1;
+        }else{gpioDigitalConfig(pin,PinOff);pinSettings[i]={};}
+      }else{
+        if(gpioOutput(current.mode))gpio_set_level(pin,current.level);
+        gpioDigitalConfig(pin,current.mode);
+      }
+    }
+    return false;
+  }else{
+    if(current.mode==PinPWM&&!ledcDetach(pin))return false;
+    if(gpioOutput(next.mode)&&gpio_set_level(pin,next.level)!=ESP_OK)return false;
+    if(next.mode!=current.mode&&!gpioDigitalConfig(pin,next.mode))return false;
+  }
+  return true;
+}
+static bool gpioApply(unsigned i,const PinSetting &next){
+  if(gpioShaped(next)&&!gpioStartWaveTimer())return false;
+  if(gpioWaveLock)xSemaphoreTake(gpioWaveLock,portMAX_DELAY);
+  bool ok=gpioDrive(i,next);
+  if(ok){pinSettings[i]=next;gpioLastDuty[i]=-1;}
+  if(gpioWaveLock)xSemaphoreGive(gpioWaveLock);
+  if(gpioWaveTimer&&esp_timer_is_active(gpioWaveTimer)&&
+     std::none_of(pinSettings,pinSettings+gpioCount,gpioShaped))esp_timer_stop(gpioWaveTimer);
+  return ok;
+}
+static bool gpioApplySet(const PinSetting *pins){
+  // Release channels before enabling other pins from the saved profile.
+  for(unsigned i=0;i<gpioCount;i++)if(pinSettings[i].mode==PinPWM&&
+     (!pins||pins[i].mode!=PinPWM||gpioPwmFrequency(pinSettings[i])!=gpioPwmFrequency(pins[i])))
+    if(!gpioApply(i,pins&&pins[i].mode!=PinPWM?pins[i]:PinSetting{}))return false;
+  for(unsigned i=0;i<gpioCount;i++)if(!gpioApply(i,pins?pins[i]:PinSetting{}))return false;
+  return true;
+}
+static bool gpioApplyProfile(const PinSetting *pins){
+  PinSetting before[gpioCount];memcpy(before,pinSettings,sizeof before);
+  if(gpioApplySet(pins))return true;
+  gpioApplySet(before);return false;
 }
 static void gpioLoad(){
   if(!gpioSupported)return;
   PinStore saved{};
-  if(prefs.getBytesLength("gpio-v1")!=sizeof saved||prefs.getBytes("gpio-v1",&saved,sizeof saved)!=sizeof saved||
-     saved.version!=1||saved.boot>gpioProfiles)return;
+  const size_t stored=prefs.getBytesLength(gpioProfileKey);
+  if(stored!=sizeof saved||prefs.getBytes(gpioProfileKey,&saved,sizeof saved)!=sizeof saved){
+#if defined(ARDUINO_XIAO_ESP32C6)
+    struct LegacyPin { uint8_t mode,level; char label[17]; };
+    struct LegacyStore { uint32_t version; uint8_t boot; struct { char name[16]; LegacyPin pins[12]; } entries[gpioProfiles]; };
+    LegacyStore legacy{};
+    if(stored||prefs.getBytesLength("gpio-v1")!=sizeof legacy||
+       prefs.getBytes("gpio-v1",&legacy,sizeof legacy)!=sizeof legacy||legacy.version!=1)return;
+    saved.version=2;saved.boot=legacy.boot;
+    for(unsigned slot=0;slot<gpioProfiles;slot++){
+      auto &dst=saved.entries[slot];const auto &src=legacy.entries[slot];
+      memcpy(dst.name,src.name,sizeof dst.name);
+      for(unsigned i=0;i<gpioCount;i++){
+        dst.pins[i].mode=src.pins[i].mode;dst.pins[i].level=src.pins[i].level;
+        memcpy(dst.pins[i].label,src.pins[i].label,sizeof dst.pins[i].label);
+      }
+    }
+#else
+    return;
+#endif
+  }
+  if(saved.version!=2||saved.boot>gpioProfiles)return;
   for(const auto &profile:saved.entries){
     if(!profile.name[0])continue;
     if(!gpioText(profile.name,sizeof profile.name,true))return;
     for(unsigned i=0;i<gpioCount;i++){
       const auto &pin=profile.pins[i];
-      if(pin.mode>PinAnalog||(pin.mode==PinAnalog&&i>2)||pin.level>1||
+      if(!gpioModeAllowed(i,pin.mode)||(pin.mode!=PinPWM&&pin.level>1)||pin.wave>WaveSaw||
+         (gpioShaped(pin)&&(!pin.hz||pin.hz>100))||
          !gpioText(pin.label,sizeof pin.label,false))return;
     }
   }
   if(saved.boot&&!saved.entries[saved.boot-1].name[0])return;
   pinStore=saved;
-  if(saved.boot)gpioApplyProfile(saved.entries[saved.boot-1].pins);
+  if(saved.boot&&!gpioApplyProfile(saved.entries[saved.boot-1].pins))Serial.println("GPIO boot profile could not be applied.");
 }
 static bool gpioSave(const PinStore &next){
-  if(prefs.putBytes("gpio-v1",&next,sizeof next)!=sizeof next)return false;
+  if(prefs.putBytes(gpioProfileKey,&next,sizeof next)!=sizeof next)return false;
   pinStore=next;
   return true;
 }
 static const char *gpioPad(unsigned i,char *name){
-  if(i==gpioCount-1)return "LED";
-  snprintf(name,4,"D%u",i);
+  if(gpioXiao&&i==11)return "LED";
+  if(gpioXiao)snprintf(name,7,"D%u",i);
+  else snprintf(name,7,"GPIO%u",gpioPins[i]);
   return name;
 }
 static int gpioLookup(JsonVariantConst pin){
@@ -1851,7 +2000,7 @@ static int gpioLookup(JsonVariantConst pin){
   }else{
     const char *name=pin|"";
     for(unsigned i=0;i<gpioCount;i++){
-      char pad[4],raw[8];
+      char pad[7],raw[8];
       snprintf(raw,sizeof raw,"GPIO%u",gpioPins[i]);
       if(!strcasecmp(name,gpioPad(i,pad))||!strcasecmp(name,raw)||!strcmp(name,raw+4))return i;
     }
@@ -1861,13 +2010,14 @@ static int gpioLookup(JsonVariantConst pin){
 static int gpioValue(unsigned i){
   const auto mode=pinSettings[i].mode;
   if(mode==PinOff)return -1;
+  if(mode==PinPWM)return gpioShaped(pinSettings[i])?pinSettings[i].level:min(255u,(unsigned)ledcRead(gpioPins[i]));
   if(mode==PinAnalog){
     if(!gpioADC){
       adc_oneshot_unit_init_cfg_t unit{};unit.unit_id=ADC_UNIT_1;
       if(adc_oneshot_new_unit(&unit,&gpioADC)!=ESP_OK)return -1;
     }
     adc_oneshot_chan_cfg_t cfg{ADC_ATTEN_DB_12,ADC_BITWIDTH_12};
-    adc_channel_t channel=(adc_channel_t)i;
+    adc_channel_t channel=(adc_channel_t)gpioAnalogChannel(i);
     int value=0;
     if(adc_oneshot_config_channel(gpioADC,channel,&cfg)!=ESP_OK||adc_oneshot_read(gpioADC,channel,&value)!=ESP_OK)return -1;
     return value;
@@ -1875,15 +2025,21 @@ static int gpioValue(unsigned i){
   return gpio_get_level((gpio_num_t)gpioPins[i]);
 }
 static void gpioPin(unsigned i,JsonObject out){
-  char pad[4];out["pin"]=String(gpioPad(i,pad));
+  char pad[7];out["pin"]=String(gpioPad(i,pad));
   out["gpio"]=gpioPins[i];
   out["mode"]=gpioModes[pinSettings[i].mode];
   out["label"]=String(pinSettings[i].label);
   int value=gpioValue(i);
   if(value<0)out["value"]=nullptr;else out["value"]=value;
   if(gpioOutput(pinSettings[i].mode))out["level"]=pinSettings[i].level;
-  if(i<3)out["adc"]=true;
-  if(i==gpioCount-1)out["activeLow"]=true;
+  if(pinSettings[i].mode==PinPWM){
+    out["frequencyHz"]=gpioSignalHz(pinSettings[i]);out["waveform"]=gpioWaves[pinSettings[i].wave];
+    if(gpioShaped(pinSettings[i]))out["duty"]=min(255u,(unsigned)ledcRead(gpioPins[i]));
+  }
+  if(gpioAnalogChannel(i)>=0)out["adc"]=true;
+  if(gpioReserved(i))out["reserved"]=true;
+  else if(!GPIO_IS_VALID_OUTPUT_GPIO(gpioPins[i]))out["inputOnly"]=true;
+  if(gpioXiao&&i==11)out["activeLow"]=true;
 }
 static void gpioProfileList(JsonObject out){
   JsonArray names=out["profiles"].to<JsonArray>();
@@ -1915,7 +2071,10 @@ static const char *gpioProfileCommand(JsonObjectConst req,JsonObject out,const c
       memcpy(next.entries[slot].pins,pinSettings,sizeof pinSettings);
     }else{
       if(slot==gpioProfiles)return "Profile not found";
-      if(use){gpioApplyProfile(next.entries[slot].pins);gpioProfileList(out);return nullptr;}
+      if(use){
+        if(!gpioApplyProfile(next.entries[slot].pins))return "Could not apply GPIO profile";
+        gpioProfileList(out);return nullptr;
+      }
       if(boot)next.boot=slot+1;
       else{
         next.entries[slot]={};
@@ -1930,33 +2089,56 @@ static const char *gpioCommand(JsonObjectConst req,JsonObject out){
   if(!gpioSupported)return "GPIO pin map unavailable on this board";
   const char *op=req["op"]|"";
   if(!strcmp(op,"list")){
+    unsigned start=req["start"]|0u;
+    if((!req["start"].isNull()&&!req["start"].is<unsigned>())||start>=gpioCount)return "Invalid GPIO page";
+    const unsigned end=min(start+12,gpioCount);
+    out["board"]=ARDUINO_BOARD;out["chip"]=ESP.getChipModel();
     JsonArray pins=out["pins"].to<JsonArray>();
-    for(unsigned i=0;i<gpioCount;i++)gpioPin(i,pins.add<JsonObject>());
+    for(unsigned i=start;i<end;i++)gpioPin(i,pins.add<JsonObject>());
+    if(end<gpioCount)out["next"]=end;
     return nullptr;
   }
-  if(!strcmp(op,"reset")){gpioApplyProfile(nullptr);return nullptr;}
+  if(!strcmp(op,"reset"))return gpioApplyProfile(nullptr)?nullptr:"Could not reset GPIO";
   if(!strncmp(op,"profile",7))return gpioProfileCommand(req,out,op);
   int i=gpioLookup(req["pin"]);
-  if(i<0)return "Use D0-D10, LED, or the corresponding GPIO number";
+  if(i<0)return "Unknown pin. Run pinmap for this board.";
   PinSetting setting=pinSettings[i];
   if(!strcmp(op,"mode")){
     const char *mode=req["mode"]|"";
-    unsigned m=0;while(m<=PinAnalog&&strcmp(mode,gpioModes[m]))m++;
-    if(m>PinAnalog||(m==PinAnalog&&i>2))return "Mode unavailable on this pin";
-    if(req["value"].isNull())setting.level=gpioOutput(setting.mode)?setting.level:0;
-    else if(!gpioOutput(m)||!req["value"].is<int>()||(unsigned)req["value"].as<int>()>1)return "Use level 0 or 1 in an output mode";
-    else setting.level=req["value"].as<int>();
+    unsigned m=0;while(m<=PinPWM&&strcmp(mode,gpioModes[m]))m++;
+    if(!gpioModeAllowed(i,m))return "Mode unavailable on this pin";
+    if(req["value"].isNull()){
+      if(!gpioOutput(m)||!gpioOutput(setting.mode))setting.level=0;
+      else if(m==PinPWM&&setting.mode!=PinPWM)setting.level=setting.level?255:0;
+      else if(m!=PinPWM&&setting.mode==PinPWM)setting.level=setting.level==255;
+    }
+    if(m!=PinPWM||setting.mode!=PinPWM){setting.wave=WaveSquare;setting.hz=0;}
     setting.mode=m;
+  }else if(!strcmp(op,"osc")){
+    if(!gpioModeAllowed(i,PinPWM))return "PWM unavailable on this pin";
+    const char *wave=req["waveform"]|"";
+    unsigned w=0;while(w<=WaveSaw&&strcmp(wave,gpioWaves[w]))w++;
+    if(w>WaveSaw)return "Choose square, sine, triangle, or saw";
+    if(!req["frequencyHz"].is<uint32_t>()||!req["frequencyHz"].as<uint32_t>())return "Use a positive whole frequency in Hz";
+    const uint32_t hz=req["frequencyHz"];
+    if(w!=WaveSquare&&hz>100)return "Use 1-100 Hz for sine, triangle, or saw";
+    if(setting.mode!=PinPWM)setting.level=255;
+    setting.mode=PinPWM;setting.wave=w;setting.hz=hz;
   }else if(!strcmp(op,"write")){
-    if(!gpioOutput(setting.mode)||!req["value"].is<int>()||(unsigned)req["value"].as<int>()>1)
-      return "Set output or open-drain mode and use level 0 or 1";
-    setting.level=req["value"].as<int>();
+    if(!gpioOutput(setting.mode))return "Set out, open-drain, or pwm mode first";
   }else if(!strcmp(op,"label")){
     const char *label=req["label"]|"";
     if(!req["label"].is<const char *>()||!gpioText(label,sizeof setting.label,false))return "Use up to 16 printable ASCII characters";
     strcpy(setting.label,label);
   }else if(strcmp(op,"read"))return "Unknown GPIO operation";
-  if(strcmp(op,"read"))gpioApply(i,setting);
+  const bool write=!strcmp(op,"write"), setMode=!strcmp(op,"mode")||!strcmp(op,"osc");
+  if(write||(setMode&&!req["value"].isNull())){
+    if(!gpioOutput(setting.mode))return "Initial level requires an output mode";
+    if(!req["value"].is<int>()||(unsigned)req["value"].as<int>()>(setting.mode==PinPWM?255u:1u))
+      return setting.mode==PinPWM?"Use a PWM duty from 0 to 255":"Use level 0 or 1 in a digital output mode";
+    setting.level=req["value"].as<int>();
+  }
+  if(strcmp(op,"read")&&!gpioApply(i,setting))return "Could not configure pin or allocate a PWM channel";
   gpioPin(i,out);return nullptr;
 }
 static void gpioReply(Peer &p,JsonObjectConst req){
@@ -1965,24 +2147,77 @@ static void gpioReply(Peer &p,JsonObjectConst req){
   const char *error=p.stage!=4?"Room authentication required":
     req["v"]!=1||!req["id"].is<uint32_t>()||!req["id"].as<uint32_t>()?"Invalid GPIO request":gpioCommand(req,out);
   out["ok"]=!error;if(error)out["error"]=error;
-  char response[1536];size_t size=serializeJson(d,response,sizeof response);
+  char response[FRAME];size_t size=serializeJson(d,response,sizeof response);
   if(!d.overflowed()&&size<sizeof response)control(p,response);
   else control(p,"{\"type\":\"error\",\"code\":\"gpio-response\"}");
 }
-static void gpioRender(Peer &p,bool live){
-  char screen[720];
-  size_t len=snprintf(screen,sizeof screen,"%s  Pin  GPIO  Mode        Value  Label\r\n",
-    live?"\x1b[H\x1b[2JGPIO live  |  q or Ctrl-C to close\r\n":"");
-  for(unsigned i=0;i<gpioCount;i++){
-    char name[4],value[6]="-";
-    const auto &pin=pinSettings[i];
-    int read=gpioValue(i);if(read>=0)snprintf(value,sizeof value,"%u",(unsigned)read);
-    len+=snprintf(screen+len,sizeof screen-len,"  %-3s  %4u  %-10s  %5s  %s\r\n",gpioPad(i,name),
-      gpioPins[i],gpioModes[pin.mode],value,pin.label);
+static void gpioMapCell(unsigned i,char *cell,size_t size,bool live){
+  char pad[7],name[18];
+  if(gpioXiao)snprintf(name,sizeof name,"%s / GPIO%u",gpioPad(i,pad),gpioPins[i]);
+  else snprintf(name,sizeof name,"%s",gpioPad(i,pad));
+  if(gpioReserved(i)){snprintf(cell,size,"%s reserved",name);return;}
+  if(!live){
+    snprintf(cell,size,"%s%s%s",name,gpioAnalogChannel(i)>=0?" ADC":"",
+      GPIO_IS_VALID_OUTPUT_GPIO(gpioPins[i])?"":" IN");
+    return;
+  }
+  char value[6]="-";int sample=gpioValue(i);if(sample>=0)snprintf(value,sizeof value,"%u",(unsigned)sample);
+  if(pinSettings[i].mode==PinPWM)
+    snprintf(cell,size,"%s %s %s %uHz",name,gpioWaves[pinSettings[i].wave],value,gpioSignalHz(pinSettings[i]));
+  else snprintf(cell,size,"%s %s %s",name,gpioModes[pinSettings[i].mode],value);
+}
+static void gpioRender(Peer &p,bool live,bool map){
+  if(map&&!gpioSupported){
+    char line[100];snprintf(line,sizeof line,"%s (%s)\r\nGPIO map unavailable for this Arduino board selection.\r\n",ARDUINO_BOARD,ESP.getChipModel());
+    output(p,line);return;
+  }
+  char screen[gpioCount*60+100];
+  size_t len=0;
+  if(live)len=snprintf(screen,sizeof screen,"\x1b[H\x1b[2J%s live  |  q or Ctrl-C to close\r\n",map?"Pinmap":"GPIO");
+  if(map){
+    len+=snprintf(screen+len,sizeof screen-len,"%s (%s)\r\n",ARDUINO_BOARD,ESP.getChipModel());
+    if(gpioXiao){
+      len+=snprintf(screen+len,sizeof screen-len,"                          +---USB-C---+\r\n");
+      const char *const power[]={"5V","GND","3V3"};
+      for(unsigned row=0;row<7;row++){
+        char left[38],right[38];
+        gpioMapCell(row,left,sizeof left,live);
+        if(row<3)snprintf(right,sizeof right,"%s",power[row]);
+        else gpioMapCell(13-row,right,sizeof right,live);
+        len+=snprintf(screen+len,sizeof screen-len,"%25s o|           |o %s\r\n",left,right);
+      }
+      len+=snprintf(screen+len,sizeof screen-len,"                          +-----------+\r\n");
+      if(gpioCount>11){
+        char led[38];gpioMapCell(11,led,sizeof led,live);
+        len+=snprintf(screen+len,sizeof screen-len,"  %s\r\n",led);
+      }
+    }else{
+      len+=snprintf(screen+len,sizeof screen-len,"  GPIO map (chip numbers)\r\n");
+      for(unsigned row=0;row<(gpioCount+1)/2;row++){
+        const unsigned other=row+(gpioCount+1)/2;
+        char left[38],right[38]="";
+        gpioMapCell(row,left,sizeof left,live);
+        if(other<gpioCount)gpioMapCell(other,right,sizeof right,live);
+        len+=snprintf(screen+len,sizeof screen-len,"  %-25s | %s\r\n",left,right);
+      }
+    }
+  }else{
+    len+=snprintf(screen+len,sizeof screen-len,"  Pin     GPIO  Mode        Value  Label\r\n");
+    for(unsigned i=0;i<gpioCount;i++){
+      char name[7],value[6]="-";
+      const auto &pin=pinSettings[i];
+      int read=gpioValue(i);if(read>=0)snprintf(value,sizeof value,"%u",(unsigned)read);
+      len+=snprintf(screen+len,sizeof screen-len,"  %-6s  %4u  %-10s  %5s  %s\r\n",gpioPad(i,name),
+        gpioPins[i],gpioReserved(i)?"reserved":gpioModes[pin.mode],value,pin.label);
+    }
   }
   if(!live){output(p,screen);return;}
   uint32_t crc=0;for(size_t i=0;i<len;i++)crc=crc*31+(uint8_t)screen[i];
   if(crc!=p.gpioViewHash){p.gpioViewHash=crc;output(p,screen);}
+}
+static void gpioWatch(Peer &p,unsigned ms,bool map){
+  p.pinmapView=map;p.gpioInterval=ms;p.gpioNext=millis()+ms;p.gpioViewHash=0;
+  if(output(p,"\x1b[?1049h\x1b[?25l"))gpioRender(p,true,map);
 }
 static char *gpioWord(char *&rest){
   rest+=strspn(rest," ");
@@ -1993,13 +2228,12 @@ static char *gpioWord(char *&rest){
 static void gpioConsole(Peer &p,char *args){
   if(!gpioSupported){output(p,"GPIO pin map unavailable on this board\r\n");return;}
   const char *op=gpioWord(args);
-  if(!*op||!strcmp(op,"list")){gpioRender(p,false);return;}
+  if(!*op||!strcmp(op,"list")){gpioRender(p,false,false);return;}
   if(!strcmp(op,"watch")){
     char *end;const char *rate=gpioWord(args);long ms=strtol(rate,&end,10);
     if(!*rate)ms=750;
     if(*end||*gpioWord(args)||ms<250||ms>5000){output(p,"Use gpio watch [250-5000 ms]\r\n");return;}
-    p.gpioInterval=ms;p.gpioNext=millis()+ms;p.gpioViewHash=0;
-    if(output(p,"\x1b[?1049h\x1b[?25l"))gpioRender(p,true);
+    gpioWatch(p,ms,false);
     return;
   }
   JsonDocument request,result;
@@ -2017,10 +2251,19 @@ static void gpioConsole(Peer &p,char *args){
   }else if(strcmp(op,"reset")){
     request["pin"]=gpioWord(args);
     if(!strcmp(op,"mode"))request["mode"]=gpioWord(args);
+    if(!strcmp(op,"osc")){
+      request["waveform"]=gpioWord(args);
+      const char *freq=gpioWord(args);char *end;
+      unsigned long hz=strtoul(freq,&end,10);
+      if(*freq&&*freq!='-'&&!*end)request["frequencyHz"]=hz;
+    }
     if(!strcmp(op,"label")){request["label"]=args+strspn(args," ");args+=strlen(args);}
-    if(!strcmp(op,"mode")||!strcmp(op,"write")){
+    if(!strcmp(op,"mode")||!strcmp(op,"write")||!strcmp(op,"osc")){
       const char *level=gpioWord(args);
-      if(*level)request["value"]=!strcmp(level,"0")?0:!strcmp(level,"1")?1:-1;
+      if(*level){
+        char *end;long value=strtol(level,&end,10);
+        request["value"]=!*end&&value>=0&&value<=255?(int)value:-1;
+      }
     }
   }
   if(*gpioWord(args)){output(p,"Unexpected argument. Type help.\r\n");return;}
@@ -2039,8 +2282,13 @@ static void gpioConsole(Peer &p,char *args){
   }else if(result["pin"].is<const char *>()){
     char value[6]="-";
     if(result["value"].is<int>())snprintf(value,sizeof value,"%u",result["value"].as<unsigned>());
-    snprintf(line,sizeof line,"%s (GPIO%u)  %s  %s  %s\r\n",result["pin"].as<const char *>(),
-      result["gpio"].as<unsigned>(),result["mode"].as<const char *>(),value,result["label"].as<const char *>());
+    if(result["waveform"].is<const char *>())
+      snprintf(line,sizeof line,"%s (GPIO%u)  %s  %lu Hz  level %u  %s\r\n",result["pin"].as<const char *>(),
+        result["gpio"].as<unsigned>(),result["waveform"].as<const char *>(),result["frequencyHz"].as<unsigned long>(),
+        result["level"].as<unsigned>(),result["label"].as<const char *>());
+    else
+      snprintf(line,sizeof line,"%s (GPIO%u)  %s  %s  %s\r\n",result["pin"].as<const char *>(),
+        result["gpio"].as<unsigned>(),result["mode"].as<const char *>(),value,result["label"].as<const char *>());
     output(p,line);
   }else output(p,"GPIO reset. Saved profiles kept.\r\n");
 }
@@ -2065,6 +2313,25 @@ static void enterRoom(Peer &p){
   output(p,"\x1b[?25h\x1b[?1049l\r\nESP-TTY   help · gpio watch · /history\r\n> ");
 }
 static void redraw(Peer &p){if(!output(p,"> "))return;if(p.used){p.line[p.used]=0;output(p,p.line);}}
+static void rememberCommand(Peer &p){
+  if(p.commandCount&&!strcmp(p.commands[p.commandCount-1],p.line))return;
+  char *copy=strdup(p.line);
+  if(!copy)return;
+  if(p.commandCount==COMMANDS){
+    free(p.commands[0]);memmove(p.commands,p.commands+1,(COMMANDS-1)*sizeof(char*));p.commandCount--;
+  }
+  p.commands[p.commandCount++]=copy;p.commandIndex=p.commandCount;
+}
+static void commandArrow(Peer &p,bool up){
+  if(p.stage!=4||p.gpioClient||(up?p.commandIndex==0:p.commandIndex==p.commandCount))return;
+  if(p.commandIndex==p.commandCount){
+    p.line[p.used]=0;memcpy(p.draft,p.line,p.used+1);
+  }
+  if(up)p.commandIndex--;else p.commandIndex++;
+  const char *line=p.commandIndex==p.commandCount?p.draft:p.commands[p.commandIndex];
+  p.used=strlen(line);memcpy(p.line,line,p.used+1);p.overflow=false;
+  if(output(p,"\r\x1b[2K"))redraw(p);
+}
 static void submit(Peer &p){
   p.line[p.used]=0;
   if(p.stage==3){
@@ -2079,26 +2346,39 @@ static void submit(Peer &p){
     if(++p.failures>=3){output(p,"Access denied.\r\n");drop(p);return;}output(p,"Incorrect. Password: ");return;
   }
   if(p.stage!=4||p.gpioClient)return;
+  p.commandIndex=p.commandCount;p.draft[0]=0;
   if(!output(p,"\r\n"))return;
   if(p.overflow){p.used=0;p.overflow=false;output(p,"[line too long]\r\n> ");return;}
   if(!p.used){output(p,"> ");return;}
   if(!strcmp(p.line,"/quit")){drop(p);return;}
-  if(!strcmp(p.line,"clear")||!strcmp(p.line,"/clear")){p.used=0;output(p,"\x1b[3J\x1b[2J\x1b[H> ");return;}
+  if(!strcmp(p.line,"clear")||!strcmp(p.line,"/clear")){rememberCommand(p);p.used=0;output(p,"\x1b[3J\x1b[2J\x1b[H> ");return;}
   if(!strcmp(p.line,"help")||!strcmp(p.line,"/help")){
-    p.used=0;output(p,
+    rememberCommand(p);p.used=0;
+    if(!output(p,
       "clear   /who   /history   /quit   Type any other text to chat.\r\n"
+      "pinmap [--live]        Up/Down recalls commands\r\n"
       "gpio list | watch [ms] | read PIN | reset\r\n"
-      "gpio mode PIN off|in|pullup|pulldown|out|open-drain|analog [0|1]\r\n"
-      "gpio write PIN 0|1     gpio label PIN [TEXT]\r\n"
-      "gpio profile list|save|use|delete|boot [NAME]\r\n"
-      "Pins: D0-D10, LED, or GPIO number. Analog: D0-D2.\r\n> ");
+      "gpio mode PIN off|in|pullup|pulldown|out|open-drain|analog|pwm [LEVEL]\r\n"
+      "gpio osc PIN square|sine|triangle|saw HZ [LEVEL]\r\n"
+      "gpio write PIN LEVEL   gpio label PIN [TEXT]\r\n"
+      "gpio profile list|save|use|delete|boot [NAME]\r\n\r\n"))return;
+    gpioRender(p,false,true);if(p.id[0])redraw(p);
+    return;
+  }
+  if(!strncmp(p.line,"pinmap",6)&&(p.line[6]==' '||!p.line[6])){
+    rememberCommand(p);p.used=0;
+    char *args=p.line+6;const char *option=gpioWord(args);
+    if(!*option)gpioRender(p,false,true);
+    else if(!strcmp(option,"--live")&&!*gpioWord(args)&&gpioSupported){gpioWatch(p,750,true);return;}
+    else output(p,"Use pinmap or pinmap --live on a supported board.\r\n");
+    if(p.id[0])redraw(p);
     return;
   }
   if(!strncmp(p.line,"gpio",4)&&(p.line[4]==' '||!p.line[4])){
-    p.used=0;gpioConsole(p,p.line+4);if(p.id[0]&&!p.gpioInterval)redraw(p);return;
+    rememberCommand(p);p.used=0;gpioConsole(p,p.line+4);if(p.id[0]&&!p.gpioInterval)redraw(p);return;
   }
-  if(!strcmp(p.line,"/history")){p.used=0;history(p);if(p.id[0])redraw(p);return;}
-  if(!strcmp(p.line,"/who")){p.used=0;for(auto *q:peers)if(q&&q->stage==4&&p.id[0]){char s[40];snprintf(s,sizeof s,"  %s\r\n",q->name);output(p,s);}if(p.id[0])redraw(p);return;}
+  if(!strcmp(p.line,"/history")){rememberCommand(p);p.used=0;history(p);if(p.id[0])redraw(p);return;}
+  if(!strcmp(p.line,"/who")){rememberCommand(p);p.used=0;for(auto *q:peers)if(q&&q->stage==4&&p.id[0]){char s[40];snprintf(s,sizeof s,"  %s\r\n",q->name);output(p,s);}if(p.id[0])redraw(p);return;}
   if(p.lastPost&&millis()-p.lastPost<600){p.used=0;output(p,"[slow down]\r\n> ");return;}
   p.lastPost=millis();char msg[250];time_t t=time(nullptr);struct tm tm{};gmtime_r(&t,&tm);char stamp[10];snprintf(stamp,sizeof stamp,"%02d:%02d",tm.tm_hour,tm.tm_min);
   // Limit displayed body so that every persisted record is complete.
@@ -2118,7 +2398,13 @@ static void terminalBytes(Peer &p,const uint8_t *data,size_t n){
       continue;
     }
     if(p.escape==1){p.escape=c=='['||c=='O'?2:0;continue;}
-    if(p.escape==2){if(c>=0x40&&c<=0x7e)p.escape=0;continue;}
+    if(p.escape>=2){
+      if(c>=0x40&&c<=0x7e){
+        if(p.escape==2&&(c=='A'||c=='B'))commandArrow(p,c=='A');
+        p.escape=0;
+      }else p.escape=3;
+      continue;
+    }
     if(c==27){p.escape=1;continue;}
     if(c=='\r'||c=='\n'){submit(p);continue;}
     if(c==3){p.used=0;p.overflow=false;wipe(p.line,sizeof p.line);output(p,p.stage==3?"\r\nPassword: ":"^C\r\n> ");continue;}
@@ -3544,7 +3830,7 @@ void loop(){
   for(auto *p:peers)if(p&&p->id[0]){
     if(now-p->last>(p->stage<4?90000u:180000u)){drop(*p);continue;}
     if(p->gpioInterval&&(int32_t)(now-p->gpioNext)>=0){
-      p->gpioNext=now+p->gpioInterval;gpioRender(*p,true);
+      p->gpioNext=now+p->gpioInterval;gpioRender(*p,true,p->pinmapView);
     }
   }
   delay(2);
