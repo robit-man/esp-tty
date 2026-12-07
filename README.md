@@ -156,6 +156,8 @@ The Arduino board selection determines the pin map. ESP-TTY displays it alongsid
 
 The watch view updates when readings or pin configuration change. Use another terminal or MCP client to make changes while the watch is open. Profiles persist in NVS, with four slots per node. Save explicitly to persist an edit. The default boot leaves GPIOs released.
 
+On the captive portal, open the pin drawer to see live readings and a trace beside each value. Each reading adds one horizontal pixel. Tap a pin to edit its label, mode, output level, or oscillator and see its recent history. The **Buses** and **Profiles** controls open the same I²C, SPI, UART, USB CDC and saved-profile operations available from the terminal. The XIAO ESP32-C6 delivered about 11 samples per second over its setup hotspot in both Chromium and iPhone-emulated WebKit.
+
 ### Peripheral buses
 
 Use the board pad names shown by `pinmap`. Start a bus on released pins, then exchange hexadecimal byte pairs. The bus owns its pins until `off` or `gpio reset`. `gpio i2c status`, `gpio spi status`, and `gpio uart status` show current assignments. Bus settings are live and start off on boot.
@@ -595,6 +597,20 @@ The status endpoint exposes separate Wi-Fi association, IP, Internet probe, time
 
 `POST /tty` accepts `action=attach|io|pins|close`, an `id`, the AP's `csrf`, and optional `data`, `cols`, or pin-page `start`. The first attach omits the ID. Terminal output includes its ANSI sequences and an `X-TTY-Session` header. The ID is scoped to the station's IP. The room password is required before reading pin state when room protection is enabled. Local sessions expire after 30 seconds of inactivity.
 
+Send `action=gpio` with a JSON `request` to run the same structured GPIO operations as MCP. Send `samples=1` with an authenticated I/O request to receive `X-TTY-Pins`. It contains three hexadecimal digits per pad in list order, with a leading hyphen for a pad without a reading.
+
+### Filesystem-backed build
+
+Generate the firmware and a one-time installer to store the TLS certificate bundle and compressed portal in LittleFS. The stock partition table labels this data partition `spiffs`.
+
+```sh
+python3 configure.py providers.production.json /tmp/node-filesystem --filesystem-assets
+```
+
+Upload the sketch in `/tmp/node-filesystem-assets` first. Wait for `TTY assets ready` on USB serial at 115200 baud, then upload the sketch in `/tmp/node-filesystem`. The installer writes and verifies `/tty-ca.bin` and `/tty-portal.gz` while preserving other LittleFS files. The firmware checks their sizes and SHA-256 hashes before using them. Use the installer again when those assets change. The original `node.ino` also supports standalone Arduino uploads with the assets embedded.
+
+To regenerate the embedded portal after editing `portal.html`, run `python3 embed_portal.py` with Terser 5.46.1 and Python `zopfli` 0.2.3.post1 installed. The generated sketch already includes the portal for Arduino builds. Use `python3 embed_portal.py --check` to verify it.
+
 ## Persistent storage and resource limits
 
 The ESP is designed for constrained flash and RAM, with bounded records and dynamic peers. Actual usable capacity depends on the board, core, partition table, TLS memory and relay limits.
@@ -676,7 +692,7 @@ Serial commands at 115200 baud:
 
 **Validation status.** A physical v22 build joined its saved Wi-Fi and preserved its key. Chromium completed a Noise handshake and ran `/who` over NATS, STOMP, and an independent HTTPS mailbox with Pointblank DNS blocked. The HTTPS case used a compact CA bundle. The board rejected a trusted chain with a mismatched name and a certificate from an untrusted issuer, then connected to the approved HTTPS provider. Wi-Fi roaming, peer capacity, and physical tests for the remaining carriers are pending.
 
-With Arduino-ESP32 3.3.13, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,308,535 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The original test board kept its relay key and registered with the managed NATS route after the update. The five Dev Module targets and XIAO C3 and S3 compile on Arduino-ESP32 3.3.12.
+With Arduino-ESP32 3.3.13, WebSockets 2.7.2, and ArduinoJson 7.4.3, the standalone app image is **1,310,560 bytes** against the stock XIAO ESP32-C6 limit of 1,310,720 bytes. The filesystem-backed app image is **1,285,584 bytes**, leaving **25,136 bytes** in that partition. Check the actual app image size, including headers, before uploading a near-capacity build.
 
 Desktop Chromium and iPhone-emulated WebKit passed the local terminal tests on a fresh board with no saved upstream Wi-Fi. Earlier bus validation covered fractional oscillator profile recall, I²C empty scans and NACKs, SPI and UART internal loopbacks, and USB CDC binary data in both directions. I²C register access with an attached peripheral is pending.
 

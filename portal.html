@@ -3,13 +3,12 @@
 <meta name="color-scheme" content="dark"><meta name="theme-color" content="#000000"><title>TTY | Local</title>
 <style>
 :root{color-scheme:dark;--text:#f0f0f0;--muted:#9c9c9c;--edge:#292929;--strong:#515151;--surface:#0c0c0c;--hover:#1c1c1c;--green:#8cdda1;--amber:#e4bc74;--red:#ffabab;--r:10px;font:400 16px/1.4 system-ui,sans-serif;background:#000;color:var(--text);-webkit-text-size-adjust:100%;text-size-adjust:100%}
-*{box-sizing:border-box}html,body{margin:0;min-height:100%;background:#000;overscroll-behavior:none;touch-action:pan-x pan-y}body{min-height:100vh;min-height:100dvh;display:flex;padding:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}
+*{box-sizing:border-box}html,body{margin:0;background:#000;overscroll-behavior:none;touch-action:pan-x pan-y;overflow:hidden}
 [hidden]{display:none!important}.panel{margin:auto;width:min(100%,340px);min-width:0;display:grid;gap:8px;padding:12px;border:1px solid var(--strong);border-radius:22px;background:#000}
-header,.row{display:flex;align-items:center;gap:8px;min-width:0}header{justify-content:space-between;padding:0 3px 3px}h1{font-size:15px;font-weight:650;letter-spacing:.025em;margin:0;display:flex;align-items:center;gap:7px}h2,label.legend{font-size:12px;font-weight:600;color:var(--muted);margin:0 3px}svg{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+header,.row{display:flex;align-items:center;gap:8px;min-width:0}header{justify-content:space-between;padding:0 3px 3px}h1{font-size:15px;font-weight:650;letter-spacing:.025em;margin:0;display:flex;align-items:center;gap:7px}h2{font-size:12px;font-weight:600;color:var(--muted);margin:0 3px}svg{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
 button,input,select,a.action{font:inherit;color:inherit;touch-action:manipulation;-webkit-tap-highlight-color:transparent}button,input,select,a.action{width:100%;min-width:0;min-height:46px;border:1px solid var(--edge);border-radius:var(--r);background:var(--surface);padding:0 12px;font-size:16px}button,a.action{font-weight:550;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:7px;text-align:center;text-decoration:none}button:disabled{opacity:.46;cursor:default}button:not(:disabled):active,a.action:active{background:#292929}button.primary{background:var(--hover);border-color:var(--strong)}input:focus,select:focus{outline:none;border-color:#acacac}button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid #ccc;outline-offset:2px}input::placeholder{color:var(--muted)}select{appearance:none;-webkit-appearance:none;padding-right:32px;text-overflow:ellipsis;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%239c9c9c' stroke-width='1.5'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E");background-size:16px;background-repeat:no-repeat;background-position:right 10px center}
-.icon{width:46px;height:46px;flex:none;padding:0}.keybox{display:flex;align-items:center;gap:8px;padding:8px 0 8px 10px;border:1px solid var(--edge);border-radius:var(--r);background:var(--surface)}#key{display:block;flex:1;min-width:0;overflow-wrap:anywhere;font:400 12px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;user-select:all;-webkit-user-select:all}.keybox button{border:0;background:none;width:42px;height:42px;min-height:42px}.stack,form{display:grid;gap:8px;min-width:0;margin:0}.hint{font-size:13px;color:var(--muted);margin:0 3px;overflow-wrap:anywhere}.pill{display:flex;align-items:center;gap:5px;color:var(--muted);font-size:12px;white-space:nowrap}.dot{width:8px;height:8px;border-radius:50%;background:#767676}.pill[data-state=connecting]{color:var(--amber)}.pill[data-state=connecting] .dot{background:var(--amber)}.pill[data-state=online]{color:var(--green)}.pill[data-state=online] .dot{background:var(--green)}.pill[data-state=error]{color:var(--red)}.pill[data-state=error] .dot{background:var(--red)}
-.sep{border:0;border-top:1px solid var(--edge);margin:3px 0}details{border:1px solid var(--edge);border-radius:var(--r);padding:0 10px;font-size:13px;color:var(--muted)}summary{cursor:pointer;min-height:40px;display:flex;align-items:center;justify-content:space-between;gap:8px;list-style:none;touch-action:manipulation}summary::-webkit-details-marker{display:none}summary svg{width:13px;height:13px}details[open] summary svg{transform:rotate(180deg)}dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 10px;margin:0 0 10px;font-size:12px}dt,dd{margin:0}dd{text-align:right;color:var(--text);overflow-wrap:anywhere}#error{color:var(--red)}#note{color:var(--muted)}#assist{display:grid;gap:8px}.status-note{padding:0 3px;overflow-wrap:anywhere}.status-note:empty{display:none}.small{font-size:13px;min-height:40px}.reuse{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:13px;margin:0 3px;min-height:28px}.reuse input{width:18px;height:18px;min-height:0;accent-color:#aaa;flex:none;padding:0}.spinner{width:13px;height:13px;border:1.5px solid #515151;border-top-color:#f0f0f0;border-radius:50%;animation:spin .65s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.spinner{animation:none}}
-body{display:block;padding:0;overflow:hidden}
+.icon{width:46px;height:46px;flex:none;padding:0}.keybox{display:flex;align-items:center;gap:8px;padding:8px 0 8px 10px;border:1px solid var(--edge);border-radius:var(--r);background:var(--surface)}#key{display:block;flex:1;min-width:0;overflow-wrap:anywhere;font:400 12px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;user-select:all;-webkit-user-select:all}.keybox button{border:0;background:none;width:42px;height:42px;min-height:42px}.stack,form{display:grid;gap:8px;min-width:0;margin:0}.hint{font-size:13px;color:var(--muted);margin:0 3px;overflow-wrap:anywhere}.pill{display:flex;align-items:center;gap:5px;color:var(--muted);font-size:12px;white-space:nowrap}.dot{width:8px;height:8px;border-radius:50%;background:#767676}.pill[data-state=connecting]{color:var(--amber)}.pill[data-state=online]{color:var(--green)}.pill[data-state=error]{color:var(--red)}.dot{background:currentColor}
+.sep{border:0;border-top:1px solid var(--edge);margin:3px 0}details{border:1px solid var(--edge);border-radius:var(--r);padding:0 10px;font-size:13px;color:var(--muted)}summary{cursor:pointer;min-height:40px;display:flex;align-items:center;justify-content:space-between;gap:8px;list-style:none;touch-action:manipulation}summary::-webkit-details-marker{display:none}summary svg{width:13px;height:13px}details[open] summary svg{transform:rotate(180deg)}dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 10px;margin:0 0 10px;font-size:12px}dt,dd{margin:0}dd{text-align:right;color:var(--text);overflow-wrap:anywhere}#error{color:var(--red)}#note{color:var(--muted)}#assist{display:grid;gap:8px}.status-note:empty{display:none}.small{font-size:13px;min-height:40px}.reuse{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:13px;margin:0 3px;min-height:28px}.reuse input{width:18px;height:18px;min-height:0;accent-color:#aaa;flex:none;padding:0}.spinner{width:13px;height:13px;border:1.5px solid #515151;border-top-color:#f0f0f0;border-radius:50%;animation:spin .65s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.spinner{animation:none}}
 #app{position:fixed;inset:var(--top,0) 0 auto;height:var(--height,100dvh);display:flex;flex-direction:column;padding-inline:env(safe-area-inset-left) env(safe-area-inset-right)}
 #controls{padding:max(5px,env(safe-area-inset-top)) 8px 2px;justify-content:flex-end;gap:2px}
 .tool{display:grid;place-items:center;flex:none;width:42px;height:42px;min-height:0;padding:0;border-color:transparent;background:none}
@@ -18,9 +17,15 @@ body{display:block;padding:0;overflow:hidden}
 #workspace{position:relative;display:flex;flex:1;min-height:0;border-top:1px solid var(--edge)}
 #pins{width:clamp(168px,26vw,248px);flex:none;border-right:1px solid var(--edge);overflow:auto;padding:10px;background:#000}
 #pin-list{list-style:none;margin:0;padding:0;font:12px/1.6 ui-monospace,monospace}
-#pin-list li{display:flex;align-items:baseline;gap:8px;padding:3px 0;overflow-wrap:anywhere}
+#pin-list button{display:flex;align-items:center;gap:1ch;min-height:0;padding:3px 0;border:0;background:none;text-align:left;font:inherit}
 #pin-list b{white-space:nowrap}
-#pin-list span{color:var(--muted)}
+#pin-list span{color:var(--muted);white-space:nowrap}
+.trace{display:block;width:0;min-width:0;height:1em;flex:1}
+#pin-history{width:100%;height:32px}
+.pin-tools{display:flex;gap:4px}
+.pin-tools button{padding-inline:4px;min-height:34px;border:0;background:none;font-size:12px}
+#gpio-dialog label{display:grid;gap:3px;font-size:13px}
+#gpio-dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font-size:12px}
 #terminal{position:relative;flex:1;min-width:0;overflow:hidden;display:flex;flex-direction:column}
 #screen{flex:1;min-height:0;overflow:auto;margin:0;padding:7px 10px;white-space:pre;font:var(--tty-size,14px)/1.25 ui-monospace,Consolas,monospace}
 #screen i{font-style:normal;background:#ccc;color:#000}
@@ -43,7 +48,8 @@ dialog::backdrop{background:#000a}
 <button id="open-device" class="tool" type="button" aria-haspopup="dialog" aria-label="Device settings" title="Device settings"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 2v12M8 2v12m5-12v12M1 6h4m1 4h4m1-6h4"/></svg></button>
 </header>
 <main id="workspace">
-<aside id="pins" aria-label="GPIO pins" hidden><h2 id="pins-title">Pins</h2><ul id="pin-list"></ul></aside>
+<aside id="pins" aria-label="GPIO pins" hidden><h2 id="pins-title">Pins</h2><ul id="pin-list"></ul>
+<div class="pin-tools" hidden><button type="button" id="open-buses">Buses</button><button type="button" id="open-profiles">Profiles</button></div></aside>
 <section id="terminal" aria-label="Local terminal">
 <pre id="screen" aria-label="Terminal output"></pre>
 <textarea id="key-input" rows="1" aria-label="Terminal input" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" enterkeyhint="send"></textarea>
@@ -60,7 +66,7 @@ dialog::backdrop{background:#000a}
 <dialog class="panel" id="device-dialog" aria-labelledby="device-title">
 <header><h1 id="device-title">Device settings</h1><button type="button" class="tool dialog-close" data-close aria-label="Close device settings">×</button></header>
 <h2>Node address</h2><div class="keybox"><code id="key">Loading...</code><button id="copy" class="icon" type="button" aria-label="Copy node key" title="Copy node key"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="1.5"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg></button></div>
-<p class="hint" id="keyHint">Keep this key private.</p>
+<p class="hint" id="keyHint" aria-live="polite"></p>
 <div class="row"><span>Text size</span><button id="font-down" type="button" aria-label="Smaller terminal text">−</button><button id="font-up" type="button" aria-label="Larger terminal text">+</button></div>
 <button id="reconnect" type="button" class="small">Reconnect terminal</button>
 <details id="diagnostics"><summary>Connection details <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></summary><dl id="status"></dl></details>
@@ -87,6 +93,12 @@ dialog::backdrop{background:#000a}
 <button id="finish" class="primary" type="button" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 8 3.5 3.5 6.5-7"/></svg>Finish</button>
 <section id="assist" hidden><hr class="sep"><h2>Network sign-in</h2><button id="nat" class="small" type="button">Enable phone routing</button><div id="login" class="stack" hidden><p class="hint">Rejoin this Wi-Fi, open login and accept the network terms. Use Safari/Chrome; temporarily disable cellular or VPN if needed.</p><a class="action small" href="http://neverssl.com/" target="_blank" rel="noopener noreferrer">Open network login</a><button id="stop" class="small" type="button">Stop routing</button></div><button id="verify" class="small" type="button">Retry relay</button><p class="hint">Routing lasts 10 min. Use only with network permission.</p></section>
 <p class="hint" id="foot">Stay on this Wi-Fi to use the local terminal.</p>
+</dialog>
+<dialog class="panel" id="gpio-dialog" aria-labelledby="gpio-title">
+<header><h1 id="gpio-title"></h1><button type="button" class="tool dialog-close" aria-label="Close GPIO settings">×</button></header>
+<div id="gpio-history" hidden><canvas id="pin-history" aria-label="Recent pin readings"></canvas><p class="hint" id="pin-sample"></p></div>
+<form class="stack" id="gpio-form"></form>
+<pre id="gpio-result" role="status" hidden></pre>
 </dialog>
 <script>
 const $=id=>document.getElementById(id), cfg=$('cfg');
@@ -116,6 +128,9 @@ $('copy').onclick=async()=>{if(!last)return;const key=$('key');let ok=false;try{
 for(const name of ['gesturestart','gesturechange','gestureend'])document.addEventListener(name,e=>e.preventDefault(),{passive:false});document.addEventListener('touchmove',e=>{if(e.touches.length>1)e.preventDefault()},{passive:false});document.addEventListener('wheel',e=>{if(e.ctrlKey)e.preventDefault()},{passive:false});
 const screen=$('screen'), keyboard=$('key-input'), pinList=$('pin-list');
 const termMessage=$('local-message'), pinDrawer=$('pins');
+const gpioDialog=$('gpio-dialog'), gpioForm=$('gpio-form'), gpioResult=$('gpio-result');
+const pinModes=['off','in','pullup','pulldown','out','open-drain','analog','pwm'];
+let pinRows=[], selectedPin=null, gpioBusy=false;
 let ttySize=14, columns=80, session='', outgoing='', terminalTimer=0;
 let attaching=true, waiting=false, closed=false, ready=false, pinsAt=0;
 try{session=sessionStorage.getItem('local-tty')||''}catch{}
@@ -191,23 +206,79 @@ async function updatePins(){
     rows.push(...data.pins);board=data.board;start=data.next;
   }while(start===rows.length&&start<49);
   $('pins-title').textContent=board;
-  pinList.replaceChildren(...rows.map(pin=>{
-    const row=document.createElement('li'), name=document.createElement('b'), value=document.createElement('span');
-    name.textContent=pin.pin;name.title='GPIO'+pin.gpio;
-    value.textContent=[pin.reserved?'reserved':pin.mode,pin.duty??pin.value,pin.label].filter(v=>v!==null&&v!=='').join(' · ');
-    row.append(name,value);
-    return row;
-  }));
+  if(pinRows.length!==rows.length){
+    pinRows=rows.map(pin=>{
+      const row=document.createElement('li'), button=document.createElement('button');
+      const name=document.createElement('b'), value=document.createElement('span'), graph=document.createElement('canvas');
+      button.type='button';name.textContent=pin.pin;graph.className='trace';graph.setAttribute('aria-hidden','true');
+      const entry={pin,row,button,value,graph,history:[]};
+      button.onclick=()=>editPin(entry);
+      button.append(name,value,graph);row.append(button);
+      return entry;
+    });
+    pinList.replaceChildren(...pinRows.map(row=>row.row));
+  }
+  rows.forEach((pin,i)=>setPin(pinRows[i],pin));
+  pinDrawer.querySelector('.pin-tools').hidden=false;
+}
+function setPin(row,pin){
+  if(pin.mode!==row.pin.mode)row.history.length=0;
+  row.pin=pin;
+  row.button.title=[`GPIO${pin.gpio}`,pin.label].filter(Boolean).join(' ');
+  pinValue(row,pin.duty??pin.value);
+}
+function pinValue(row,value){
+  const mode=row.pin.reserved?'reserved':row.pin.mode;
+  const text=value===null?mode:`${mode} ${value}`;
+  if(row.value.textContent!==text)row.value.textContent=text;
+}
+function drawTrace(canvas,history,limit){
+  const w=canvas.clientWidth,h=canvas.clientHeight;
+  if(!w||!h)return;
+  if(canvas.width!==w)canvas.width=w;
+  if(canvas.height!==h)canvas.height=h;
+  const context=canvas.getContext('2d');
+  context.clearRect(0,0,w,h);
+  context.strokeStyle='#aaa';context.lineWidth=1;context.beginPath();
+  const points=history.slice(-w);
+  let drawing=false;
+  points.forEach((sample,i)=>{
+    if(sample===null){drawing=false;return}
+    const x=w-points.length+i+.5,y=h-1-Math.min(1,sample/limit)*(h-2);
+    if(drawing)context.lineTo(x,y);
+    else context.moveTo(x,y);
+    drawing=true;
+  });
+  context.stroke();
+}
+function showSamples(samples){
+  if(!samples||samples.length!==3*pinRows.length)return;
+  pinRows.forEach((row,i)=>{
+    const raw=samples.slice(i*3,i*3+3);
+    const value=raw[0]==='-'?null:parseInt(raw,16);
+    row.history.push(value);
+    if(row.history.length>512)row.history.shift();
+    pinValue(row,value);
+    const limit=row.pin.mode==='analog'?4095:row.pin.mode==='pwm'?255:1;
+    drawTrace(row.graph,row.history,limit);
+    if(selectedPin===row&&gpioDialog.open){
+      drawTrace($('pin-history'),row.history,limit);
+      const seen=row.history.filter(v=>v!==null);
+      $('pin-sample').textContent=seen.length?
+        `${value??'—'}   Range ${Math.min(...seen)}–${Math.max(...seen)}`:'No readings';
+    }
+  });
 }
 async function exchange(){
   if(closed||finished)return;
   if(!csrf){schedule(500);return}
   waiting=true;
-  let next=450;
+  const monitoring=!pinDrawer.hidden||gpioDialog.open;
+  let next=monitoring?50:450;
   const data=outgoing.slice(0,100);
   outgoing=outgoing.slice(data.length);
   try{
-    const r=await localRequest({action:attaching?'attach':'io',cols:columns,data});
+    const r=await localRequest({action:attaching?'attach':'io',cols:columns,data,samples:monitoring?'1':''});
     if(r.status===409&&session){saveSession('');reconnect();return}
     if(!r.ok)throw Error(r.status);
     const text=await r.text();
@@ -215,16 +286,168 @@ async function exchange(){
     attaching=false;closed=!session;ready=r.headers.get('X-TTY-Ready')==='1';
     if(text)feed(text);
     report(closed?'Terminal closed. Click the terminal to reconnect.':'');
-    if(!pinDrawer.hidden){
-      if(!ready)$('pins-title').textContent='Unlock the terminal to view pins';
+    if(monitoring){
+      if(!ready){
+        $('pins-title').textContent='Unlock the terminal to view pins';
+        pinList.hidden=true;pinDrawer.querySelector('.pin-tools').hidden=true;
+      }
       else if(Date.now()>=pinsAt&&!outgoing){
         pinsAt=Date.now()+750;
         try{await updatePins()}catch{$('pins-title').textContent='Pins unavailable'}
       }
+      if(ready){pinList.hidden=false;showSamples(r.headers.get('X-TTY-Pins'))}
     }
   }catch{report('Local terminal link interrupted. Reconnecting…');next=1500}
   finally{waiting=false;schedule(outgoing?0:document.hidden?1500:next)}
 }
+function gpioMessage(text){gpioResult.textContent=text;gpioResult.hidden=!text}
+async function gpioRequest(request){
+  if(!ready)throw Error('Connect the terminal to use GPIO');
+  const response=await localRequest({action:'gpio',request:JSON.stringify(request)});
+  if(!response.ok)throw Error(await response.text()||response.status);
+  pinsAt=0;
+  return response.json();
+}
+function openGpio(title,row=null){
+  selectedPin=row;
+  $('gpio-title').textContent=title;
+  $('gpio-history').hidden=!row;
+  gpioForm.replaceChildren();gpioMessage('');
+  if(!gpioDialog.open)gpioDialog.showModal();
+  schedule();
+}
+function field(name,text,options){
+  const label=document.createElement('label');
+  const input=document.createElement(options?'select':'input');
+  input.name=name;input.setAttribute('aria-label',text);
+  if(options)options.forEach(item=>{
+    const [value,caption]=Array.isArray(item)?item:[item,item];
+    input.add(new Option(caption,value));
+  });
+  label.append(text,input);gpioForm.append(label);
+  return input;
+}
+function gpioSubmit(caption,apply){
+  const button=document.createElement('button');
+  button.className='primary';button.textContent=caption;
+  gpioForm.append(button);
+  gpioForm.onsubmit=async event=>{
+    event.preventDefault();
+    if(gpioBusy)return;
+    gpioBusy=button.disabled=true;gpioMessage('');
+    try{await apply(Object.fromEntries(new FormData(gpioForm)))}
+    catch(e){gpioMessage(e.message)}
+    finally{gpioBusy=button.disabled=false;schedule()}
+  };
+}
+function editPin(row){
+  const pin=row.pin;
+  openGpio(`${pin.pin} · GPIO${pin.gpio}`,row);
+  const label=field('label','Label');label.maxLength=16;label.value=pin.label;
+  const owned=!pinModes.includes(pin.mode);
+  const modes=pinModes.filter(mode=>mode==='off'||(!pin.reserved&&(
+    mode==='analog'?pin.adc:!pin.inputOnly||mode==='in')));
+  const mode=field('mode','Mode',owned?[[pin.mode,pin.mode.toUpperCase()]]:modes);
+  mode.value=pin.mode;mode.disabled=owned||!!pin.reserved;
+  const level=field('value','Level');level.type='number';level.min=0;level.required=true;
+  const wave=field('waveform','Waveform',['square','sine','triangle','saw']);
+  const frequency=field('frequencyHz','Frequency (Hz)');
+  frequency.type='number';frequency.min=.001;frequency.step=.001;frequency.required=true;
+  wave.value=pin.waveform||'square';frequency.value=pin.frequencyHz??1000;level.value=pin.level??0;
+  function visibility(input,visible){input.disabled=!visible;input.parentElement.hidden=!visible}
+  mode.onchange=()=>{
+    const pwm=mode.value==='pwm';
+    level.max=pwm?255:1;
+    level.value=Math.min(+level.value,+level.max);
+    visibility(level,pwm||mode.value==='out'||mode.value==='open-drain');
+    visibility(wave,pwm);visibility(frequency,pwm);
+  };
+  mode.onchange();
+  gpioSubmit('Apply',async data=>{
+    const request={op:'label',pin:pin.pin,label:data.label};
+    if(!mode.disabled){
+      request.op=data.mode==='pwm'?'osc':'mode';request.mode=data.mode;
+      if(data.value!==undefined)request.value=Number(data.value);
+      if(request.op==='osc'){request.waveform=data.waveform;request.frequencyHz=Number(data.frequencyHz)}
+    }
+    setPin(row,await gpioRequest(request));
+    gpioDialog.close();
+  });
+  if(owned){
+    const button=document.createElement('button');
+    button.type='button';button.textContent='Bus settings';button.onclick=()=>editBus(pin.mode);
+    gpioForm.append(button);
+  }
+}
+const buses={
+  i2c:{name:'I²C',pins:['sda','scl'],commands:['scan','read','write','xfer']},
+  spi:{name:'SPI',pins:['sck','mosi','miso','cs'],commands:['xfer']},
+  uart:{name:'UART',pins:['tx','rx'],commands:['read','write']},
+  usb:{name:'USB CDC',pins:[],commands:['read','write']}
+};
+const busActions={status:'Status',on:'Start',off:'Stop',scan:'Scan',read:'Read',write:'Write',xfer:'Transfer'};
+function editBus(protocol='i2c',action='status'){
+  openGpio('Buses');
+  const settings=buses[protocol];
+  const bus=field('op','Protocol',Object.entries(buses).map(([id,b])=>[id,b.name]));
+  bus.value=protocol;bus.onchange=()=>editBus(bus.value);
+  const actions=['status',...(settings.pins.length?['on','off']:[]),...settings.commands];
+  const command=field('action','Action',actions.map(id=>[id,busActions[id]]));
+  command.value=action;command.onchange=()=>editBus(protocol,command.value);
+  if(action==='on'){
+    const pads=[['','Choose pin'],...pinRows.filter(row=>!row.pin.reserved).map(({pin})=>[pin.pin,`${pin.pin} / GPIO${pin.gpio}`])];
+    for(const pad of settings.pins)field(pad,pad.toUpperCase(),pads).required=true;
+    field(protocol==='uart'?'baud':'hz',protocol==='uart'?'Baud':'Clock (Hz)').type='number';
+    if(protocol==='spi')field('mode','SPI mode',['0','1','2','3']);
+  }
+  if(protocol==='i2c'&&['read','write','xfer'].includes(action)){
+    const address=field('address','Device address');address.placeholder='0x48';address.required=true;
+  }
+  if(action==='write'||action==='xfer'){
+    const data=field('hex','Bytes (hex)');data.required=true;data.pattern='(?:[0-9a-fA-F]{2}){1,64}';
+  }
+  if(action==='read'||(protocol==='i2c'&&action==='xfer')){
+    const count=field('count','Read bytes');count.type='number';count.min=1;count.max=64;count.value=1;count.required=true;
+  }
+  gpioSubmit(busActions[action],async data=>{
+    for(const key of ['hz','baud','mode','address','count']){
+      if(data[key])data[key]=Number(data[key]);
+      else delete data[key];
+    }
+    const response=await gpioRequest(data);
+    gpioMessage(Object.entries(response).map(([key,value])=>
+      key==='addresses'?value.map(address=>'0x'+address.toString(16)).join(' ')||'No devices':
+      `${key} ${value}`).join('\n'));
+  });
+}
+async function editProfiles(){
+  openGpio('GPIO profiles');
+  const actions={save:'Save current pins',use:'Apply profile',boot:'Use on boot',delete:'Delete profile',reset:'Reset GPIO'};
+  const action=field('action','Action',Object.entries(actions));
+  const name=field('name','Profile name');name.maxLength=15;name.required=true;name.setAttribute('list','gpio-profile-names');
+  const list=document.createElement('datalist');list.id='gpio-profile-names';gpioForm.append(list);
+  action.onchange=()=>{
+    name.disabled=action.value==='reset';
+    name.parentElement.hidden=name.disabled;
+    name.placeholder=action.value==='boot'?'Name or off':'';
+  };
+  function showProfiles({profiles,boot}){
+    list.replaceChildren(...profiles.map(item=>new Option(item)));
+    gpioMessage(`Saved ${profiles.join(', ')||'none'}\nBoot ${boot||'off'}`);
+  }
+  gpioSubmit('Apply',async data=>{
+    const reset=data.action==='reset';
+    if((reset||data.action==='delete')&&!confirm(reset?'Release all pins and clear their labels?':'Delete this profile?'))return;
+    const op=reset?'reset':'profile-'+data.action;
+    const result=await gpioRequest({op,name:data.name});
+    showProfiles(reset?await gpioRequest({op:'profiles'}):result);
+  });
+  try{showProfiles(await gpioRequest({op:'profiles'}))}
+  catch(e){gpioMessage(e.message)}
+}
+$('open-buses').onclick=()=>editBus();
+$('open-profiles').onclick=editProfiles;
+gpioDialog.querySelector('.dialog-close').onclick=()=>gpioDialog.close();
 function reconnect(){
   closed=false;attaching=true;outgoing='';displayBuffer=newScreen();alternate=null;visibleCaret=true;fragment='';
   screen.replaceChildren();schedule();

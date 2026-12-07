@@ -2,11 +2,14 @@
 """Build an ESP-TTY sketch from the shared TTY provider registry."""
 
 import argparse
+import gzip
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
 import struct
 from urllib.parse import urlsplit
+import zlib
 
 
 ROUTE_KINDS = {
@@ -46,8 +49,8 @@ def firmware_routes(config):
     return list(result)
 
 
-def embed_ca_bundle(bundle):
-    """Validate the ESP-IDF 5.5 offset table and define its two linker symbols."""
+def validate_ca_bundle(bundle):
+    """Validate the ESP-IDF 5.5 offset table."""
     if len(bundle) < 8:
         raise ValueError("Expected an ESP-IDF 5.5 certificate bundle")
     table_size, = struct.unpack_from("<I", bundle)
@@ -66,6 +69,8 @@ def embed_ca_bundle(bundle):
             raise ValueError("Certificate bundle subjects must be unique and sorted")
         previous = subject
 
+
+def ca_section(bundle):
     lines = [
         'asm(".pushsection .rodata.tty_ca_bundle,\\\"a\\\",@progbits\\n"',
         '    ".balign 4\\n"',
@@ -77,6 +82,11 @@ def embed_ca_bundle(bundle):
         lines.append(f'    ".byte {values}\\n"')
     lines.extend(['    "_binary_x509_crt_bundle_end:\\n"', '    ".popsection\\n");'])
     return "\n".join(lines)
+
+
+def embed_ca_bundle(bundle):
+    validate_ca_bundle(bundle)
+    return ca_section(bundle)
 
 
 def configure(sketch, routes, ca_bundle=None, sdk_ca_bundle=False):
@@ -105,6 +115,96 @@ def configure(sketch, routes, ca_bundle=None, sdk_ca_bundle=False):
     return sketch
 
 
+def asset_bytes(section):
+    return bytes(int(token, 16) for token in re.findall(r"0x([0-9a-f]{2})", section))
+
+
+def asset_metadata(name, variable, data):
+    digest = ",".join(f"0x{byte:02x}" for byte in sha256(data).digest())
+    return f"#define {name} {len(data)}\nstatic const uint8_t {variable}[32]={{{digest}}};"
+
+
+def filesystem_assets(sketch):
+    """Move the two immutable payloads to LittleFS and keep their hashes in the app."""
+    ca_begin, ca_end = "// BEGIN TTY CA BUNDLE", "// END TTY CA BUNDLE"
+    prefix, marker, rest = sketch.partition(ca_begin)
+    if not marker or ca_end not in rest:
+        raise ValueError("Missing firmware CA bundle marker")
+    ca, suffix = rest.split(ca_end, 1)
+    bundle = asset_bytes(ca)
+    if "#define TTY_CA_SIZE " in ca:
+        bundle = zlib.decompress(bundle)
+    validate_ca_bundle(bundle)
+    # Resolve the SDK's fallback symbols without linking another root bundle.
+    metadata = asset_metadata("TTY_CA_FILE_SIZE", "ttyCAFileHash", bundle)
+    sketch = prefix + "\n".join([ca_begin, metadata, ca_section(bytes(4)), ca_end]) + suffix
+
+    portal_begin = "// BEGIN GENERATED PORTAL (python3 embed_portal.py)"
+    portal_end = "// END GENERATED PORTAL"
+    prefix, marker, rest = sketch.partition(portal_begin)
+    if not marker or portal_end not in rest:
+        raise ValueError("Missing firmware portal marker")
+    portal, suffix = rest.split(portal_end, 1)
+    page = asset_bytes(portal)
+    if not page or not gzip.decompress(page):
+        raise ValueError("Missing gzip portal payload")
+    metadata = asset_metadata("TTY_PORTAL_FILE_SIZE", "ttyPortalFileHash", page)
+    sketch = prefix + "\n".join([portal_begin, metadata, portal_end]) + suffix
+    return sketch, {"tty-ca.bin": bundle, "tty-portal.gz": page}
+
+
+def write_asset_installer(sketch_directory, files):
+    """Generate a one-time sketch that updates the two files without erasing LittleFS."""
+    folder = sketch_directory.with_name(sketch_directory.name + "-assets")
+    folder.mkdir(parents=True, exist_ok=True)
+    source = ['#include <LittleFS.h>', '#include <esp_partition.h>']
+    for index, data in enumerate(files.values()):
+        source.append(f"static const uint8_t asset{index}[] PROGMEM={{")
+        for offset in range(0, len(data), 16):
+            source.append("  " + ",".join(f"0x{x:02x}" for x in data[offset:offset + 16]) + ",")
+        source.append("};")
+    source.append(r'''
+static bool blankPartition(){
+  const auto *part=esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "spiffs");
+  uint8_t bytes[256];
+  if(!part)return false;
+  for(size_t offset=0;offset<part->size;offset+=sizeof bytes){
+    const size_t n=min<size_t>(sizeof bytes,part->size-offset);
+    if(esp_partition_read(part,offset,bytes,n)!=ESP_OK)return false;
+    for(size_t i=0;i<n;i++)if(bytes[i]!=0xff)return false;
+  }
+  return true;
+}
+static bool install(const char *name,const uint8_t *bytes,size_t size){
+  const char *temporary="/.tty-asset-install";
+  File file=LittleFS.open(temporary,"w");
+  if(!file)return false;
+  const size_t written=file.write(bytes,size);
+  file.close();
+  if(written!=size)return false;
+  file=LittleFS.open(temporary,"r");
+  uint8_t block[256];
+  if(!file||file.size()!=size)return false;
+  for(size_t offset=0;offset<size;offset+=sizeof block){
+    const size_t n=min(sizeof block,size-offset);
+    if(file.read(block,n)!=n||memcmp(block,bytes+offset,n))return false;
+  }
+  file.close();
+  return LittleFS.rename(temporary,name);
+}
+static const char *status="Could not mount LittleFS. Existing files were kept.";
+void setup(){
+  Serial.begin(115200);
+  if(!LittleFS.begin(false)&&(!blankPartition()||!LittleFS.begin(true)))return;
+  status="Could not install the setup assets.";
+''')
+    for index, name in enumerate(files):
+        source.append(f'  if(!install("/{name}",asset{index},sizeof asset{index}))return;')
+    source.append('  status="TTY assets ready";\n}\nvoid loop(){Serial.println(status);delay(1000);}\n')
+    (folder / (folder.name + ".ino")).write_text("\n".join(source), encoding="utf-8")
+    return folder
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("registry", type=Path)
@@ -112,6 +212,7 @@ def main():
     trust = cli.add_mutually_exclusive_group()
     trust.add_argument("--ca-bundle", type=Path, help="use a custom ESP-IDF 5.5 x509_crt_bundle")
     trust.add_argument("--sdk-ca-bundle", action="store_true", help="use the SDK's full CA bundle")
+    cli.add_argument("--filesystem-assets", action="store_true", help="load the CA bundle and portal from LittleFS")
     args = cli.parse_args()
     try:
         config = json.loads(args.registry.read_text(encoding="utf-8"))
@@ -120,10 +221,16 @@ def main():
         if output.resolve() == source.resolve():
             raise ValueError("Choose a separate directory for the configured sketch")
         ca_bundle = args.ca_bundle.read_bytes() if args.ca_bundle else None
+        if args.filesystem_assets and args.sdk_ca_bundle:
+            raise ValueError("Use the stock or a custom CA bundle with --filesystem-assets")
         sketch = configure(source.read_text(encoding="utf-8"), firmware_routes(config), ca_bundle, args.sdk_ca_bundle)
         args.sketch_directory.mkdir(parents=True, exist_ok=True)
+        if args.filesystem_assets:
+            sketch, files = filesystem_assets(sketch)
+            installer = write_asset_installer(args.sketch_directory, files)
+            print(f"Flash {installer} first, then flash {args.sketch_directory}.")
         output.write_text(sketch, encoding="utf-8")
-    except (AttributeError, OSError, TypeError, ValueError) as error:
+    except (AttributeError, OSError, TypeError, ValueError, zlib.error) as error:
         cli.error(str(error))
 
 

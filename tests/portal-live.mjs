@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {randomBytes} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {pathToFileURL} from 'node:url';
 
@@ -15,8 +16,10 @@ for (const [engine, name, settings] of [
   try {
     const page = await browser.newPage(settings);
     const errors = [], external = [];
+    let samples = 0;
     page.on('pageerror', error => errors.push(error.message));
     page.on('request', request => { if (new URL(request.url()).origin !== url) external.push(request.url()); });
+    page.on('response', response => { if (response.headers()['x-tty-pins']) samples++; });
     const info = await (await page.request.get(url+'/info')).json();
     assert.equal(info.ip,'','Expected the ESP setup AP with its upstream station disconnected');
     assert.equal(info.relay,'waiting');
@@ -71,11 +74,72 @@ for (const [engine, name, settings] of [
     await page.getByRole('button',{name:'Show pins'}).click();
     const led = page.locator('#pin-list li').filter({has:page.getByText('LED',{exact:true})});
     await led.getByText('off',{exact:true}).waitFor();
+    const editing = page.locator('#gpio-dialog');
+    const profile = 'ui-' + randomBytes(4).toString('hex');
+    let savedProfile = false;
     try {
+      await led.getByRole('button').click();
+      await editing.getByLabel('Mode',{exact:true}).selectOption('pwm');
+      await editing.getByLabel('Label',{exact:true}).fill('Bench LED');
+      await editing.getByLabel('Frequency (Hz)').fill('2.5');
+      await editing.getByLabel('Level',{exact:true}).fill('128');
+      await editing.getByRole('button',{name:'Apply',exact:true}).click();
+      await editing.waitFor({state:'hidden'});
+      await led.getByText(/^pwm (0|255)$/).waitFor();
+      assert.equal(await led.getByRole('button').getAttribute('title'),'GPIO15 Bench LED');
+      const before = samples, start = performance.now();
+      await page.waitForTimeout(1200);
+      const rate = (samples-before)*1000/(performance.now()-start);
+      assert.ok(rate>=7,`Expected responsive pin sampling, received ${rate.toFixed(1)} samples/s`);
+      const pixels = await led.locator('canvas').evaluate(graph=>{
+        const {width,height} = graph.getBoundingClientRect();
+        const context = graph.getContext('2d');
+        const data = context.getImageData(0,0,graph.width,graph.height).data;
+        return {width,height,ink:data.some((value,index)=>index%4===3&&value>0)};
+      });
+      assert.ok(pixels.width>20 && pixels.height<=14 && pixels.ink,'Expected a thin inline trace');
+      console.log(name+' GPIO cadence '+rate.toFixed(1)+' samples/s');
+      await led.getByRole('button').click();
+      assert.equal(await editing.getByLabel('Frequency (Hz)').inputValue(),'2.5');
+      assert.equal(await editing.getByLabel('Level',{exact:true}).inputValue(),'128');
+      await editing.getByText(/Range 0–255/).waitFor();
+      await editing.getByRole('button',{name:'Close GPIO settings'}).click();
+
+      await page.getByRole('button',{name:'Profiles',exact:true}).click();
+      await editing.getByText(/Saved/).waitFor();
+      await editing.getByLabel('Profile name').fill(profile);
+      savedProfile = true;
+      await editing.getByRole('button',{name:'Apply',exact:true}).click();
+      await editing.locator('#gpio-result').filter({hasText:profile}).waitFor();
+      await editing.getByRole('button',{name:'Close GPIO settings'}).click();
       await cmd('gpio mode LED out 1');
-      await led.getByText('out · 1',{exact:true}).waitFor();
+      await led.getByText('out 1',{exact:true}).waitFor();
+      await page.getByRole('button',{name:'Profiles',exact:true}).click();
+      await editing.getByLabel('Action').selectOption('use');
+      await editing.getByLabel('Profile name').fill(profile);
+      await editing.getByRole('button',{name:'Apply',exact:true}).click();
+      await editing.locator('#gpio-result').filter({hasText:profile}).waitFor();
+      await editing.getByRole('button',{name:'Close GPIO settings'}).click();
+      await led.getByText(/^pwm (0|255)$/).waitFor();
+
+      await page.getByRole('button',{name:'Buses',exact:true}).click();
+      await editing.getByLabel('Action').selectOption('on');
+      await editing.getByLabel('SDA',{exact:true}).selectOption('D4');
+      await editing.getByLabel('SCL',{exact:true}).selectOption('D5');
+      await editing.getByRole('button',{name:'Start',exact:true}).click();
+      await editing.getByText(/enabled true/).waitFor();
+      await editing.getByLabel('Action').selectOption('scan');
+      await editing.getByRole('button',{name:'Scan',exact:true}).click();
+      await editing.getByText(/No devices/).waitFor();
+      await editing.getByLabel('Action').selectOption('off');
+      await editing.getByRole('button',{name:'Stop',exact:true}).click();
+      await editing.getByText(/enabled false/).waitFor();
+      await editing.getByRole('button',{name:'Close GPIO settings'}).click();
+
+      await cmd('gpio mode LED out 1');
+      await led.getByText('out 1',{exact:true}).waitFor();
       await cmd('gpio write LED 0');
-      await led.getByText('out · 0',{exact:true}).waitFor();
+      await led.getByText('out 0',{exact:true}).waitFor();
       await cmd('gpio watch 500');
       await page.waitForFunction(() => document.querySelector('#screen').textContent.includes('GPIO live'));
       await page.keyboard.press('Control+c');
@@ -97,7 +161,11 @@ for (const [engine, name, settings] of [
       await page.keyboard.press('ArrowUp');
       await page.waitForFunction(() => document.querySelector('#screen').textContent.trimEnd().endsWith('> gpio read LED'));
     } finally {
+      if (await editing.isVisible()) await editing.getByRole('button',{name:'Close GPIO settings'}).click();
       await page.keyboard.press('Control+c');
+      await cmd('gpio i2c off');
+      if(savedProfile)await cmd('gpio profile delete '+profile);
+      await cmd('gpio label LED');
       await cmd('gpio mode LED off');
       await page.waitForFunction(() => document.querySelector('#screen').textContent.includes('LED (GPIO15)  off'));
     }
