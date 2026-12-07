@@ -124,7 +124,43 @@ python3 /path/to/gen_crt_bundle.py --input /path/to/roots.pem
 python3 configure.py providers.json /tmp/tty-node --ca-bundle ./x509_crt_bundle
 ```
 
-The selected roots replace the SDK bundle in app flash. TLS still verifies the certificate chain, hostname, and validity dates. Include any planned replacement root before a provider rotates its certificate chain. Omit `--ca-bundle` to use the full SDK store again. No filesystem image is needed. The node derives its persistent capability from a 32-byte seed in NVS.
+The stock sketch embeds the 43 common roots generated from the ESP-IDF v5.5.1 certificate list and its common-root filter. TLS verifies the certificate chain, hostname, and validity dates. For other providers, use `--ca-bundle` with appropriate roots or `--sdk-ca-bundle` with a larger app partition. Include planned replacement roots before a provider rotates its chain. No filesystem image is needed. The node derives its persistent capability from a 32-byte seed in NVS. [ESP-IDF certificate bundles](https://docs.espressif.com/projects/esp-idf/en/v5.5.1/esp32c6/api-reference/protocols/esp_crt_bundle.html)
+
+## GPIO console
+
+Connect in TTY with the node's existing relay key. Use `clear` to clear the terminal, `help` for commands, and `/history` to display saved chat. Text outside the commands is sent to chat. GPIO commands and their replies stay in your session.
+
+| Command | Action |
+| --- | --- |
+| `gpio list` | Show all available pads, modes, readings and labels |
+| `gpio watch [ms]` | Open a live ASCII table, sampled every 750 ms by default. Press Q, Enter or Ctrl-C to leave |
+| `gpio read PIN` | Read one pin |
+| `gpio mode PIN MODE [0|1]` | Configure `off`, `in`, `pullup`, `pulldown`, `out`, `open-drain`, or `analog` |
+| `gpio write PIN 0|1` | Drive an output. In open-drain mode, 1 releases the line |
+| `gpio label PIN [TEXT]` | Set a label of up to 16 printable ASCII characters. Omit the text to clear it |
+| `gpio profile list` | List saved profiles and the selected boot profile |
+| `gpio profile save NAME` | Store the current pin modes, output levels and labels in flash |
+| `gpio profile use NAME` | Apply a saved profile immediately |
+| `gpio profile boot NAME` | Apply this profile on future boots. Use `off` to disable auto-apply |
+| `gpio profile delete NAME` | Delete a saved profile |
+| `gpio reset` | Release the live pins and clear their labels while keeping saved profiles |
+
+Build for `XIAO_ESP32C6` to enable its pin map. Use D0–D10, their chip GPIO numbers, or `LED` for the active-low onboard LED. The XIAO pad mapping in D0–D10 order is GPIO 0, 1, 2, 21, 22, 23, 16, 17, 19, 20 and 18. The onboard LED is GPIO 15. D0–D2 also support raw 12-bit analog readings. `off` releases the pin and has no reading. USB, flash, RF and other board-reserved signals remain under board control. These are 3.3 V pins. [Seeed XIAO ESP32-C6 pinout](https://wiki.seeedstudio.com/xiao_esp32c6_getting_started/)
+
+The watch view updates when readings or pin configuration change. Use another terminal or MCP client to make changes while the watch is open. Profiles persist in NVS, with four slots per node. Save explicitly to persist an edit. The default boot leaves GPIOs released.
+
+### Structured GPIO API and MCP
+
+Use a Noise control frame with JSON `{"type":"hello","v":1,"user":"gpio-agent","gpio":1}`. A GPIO client receives `gpio-ready` after room authentication. For a protected room, the node first sends `gpio-auth`; submit the room password as an encrypted terminal data frame ending in CR, then wait for `gpio-ready`. Use `ping` for idle keepalive and start a new session after a disconnect.
+
+```json
+{"type":"gpio","v":1,"id":1,"op":"mode","pin":"D0","mode":"out","value":0}
+{"type":"gpio-result","v":1,"id":1,"pin":"D0","gpio":0,"mode":"out","label":"","value":0,"level":0,"adc":true,"ok":true}
+```
+
+Every request has a nonzero unsigned 32-bit `id`. Each reply echoes that ID and carries `ok`, or `ok:false` with an `error`. Supported operations are `list`, `read`, `mode`, `write`, `label`, `reset`, `profiles`, `profile-save`, `profile-use`, `profile-delete` and `profile-boot`. Profile operations use `name`. `list` returns a `pins` array. A pin result uses `value` for the sensed reading and `level` for the requested output drive. Access follows the node's existing relay key and room password policy.
+
+Use TTY's local stdio MCP server for direct structured access from an agent. It uses the same encrypted protocol, so the node needs only its normal outbound broker connection. [Set up GPIO MCP](https://github.com/robit-man/tty#esp-tty-gpio-mcp)
 
 ## Installation and onboarding
 
@@ -598,7 +634,7 @@ Serial commands at 115200 baud:
 
 **Validation status.** A physical v22 build joined its saved Wi-Fi and preserved its key. Chromium completed a Noise handshake and ran `/who` over NATS, STOMP, and an independent HTTPS mailbox with Pointblank DNS blocked. The HTTPS case used a compact CA bundle. The board rejected a trusted chain with a mismatched name and a certificate from an untrusted issuer, then connected to the approved HTTPS provider. Wi-Fi roaming, peer capacity, and physical tests for the remaining carriers are pending.
 
-With Arduino-ESP32 3.3.12, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock sketch uses **1,299,074 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. The physical board kept its relay key after the upgrade and exchanged encrypted chat input and output from the live TTY site over the public Coracle Nostr relay. TLS negotiation on the managed NATS endpoint and `relay.nostr.net` returned error `-19584` on that board. It switched providers automatically and verified TLS on the working route. The compressed setup page lives in program flash and expands on a setup request.
+With Arduino-ESP32 3.3.12, WebSockets 2.7.2, and ArduinoJson 7.4.3, the stock GPIO sketch uses **1,269,336 of 1,310,720 bytes** on the default XIAO ESP32-C6 partition. A physical board connected through a certificate-verified test endpoint on the managed NATS backend. The live TTY page cleared the console and displayed a live LED change made through the stdio MCP server. The hardware test also verified ADC readings, reserved-pin rejection, labels, and profile save and recall. A boot check confirmed that the saved profile restored the LED mode, level, and label after reflash. Direct public TLS negotiation was intermittent on the test board. The compressed setup page lives in program flash and expands on a setup request.
 
 A generated registry enabling every native route family used **1,304,554 bytes** with the SDK CA bundle and **1,236,098 bytes** with a 528-byte test bundle containing two roots. Both builds use the same stock partition table. HTTPS polling uses the mailbox's length-delimited binary protocol over a verified TLS connection. It bounds header and response sizes and keeps a connection open when the mailbox allows it.
 
