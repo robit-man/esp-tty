@@ -1,5 +1,7 @@
 # ESP-TTY
 
+> **Experimental BLE hotspot proxy branch:** the ESP32-C6 can use a phone hotspot as its uplink and relay passive, bounded BLE observations to a mobile web UI through the existing encrypted multi-provider TTY protocol. See [BLE setup, wire extension, build and qualification](docs/ble-hotspot-proxy.md). Hardware compilation and end-to-end validation are pending.
+
 **A persistent, encrypted, addressable terminal chat node on a single ESP32-C6.**
 
 ESP-TTY turns a small, Wi-Fi-connected microcontroller into an independently addressable chat server. Save up to eight Wi-Fi networks through its own captive portal, share its 64-character hexadecimal connection key, and connect to it from the existing TTY interpreter without knowing its IP address, configuring a router, or hosting a public web server on the device.

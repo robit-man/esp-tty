@@ -51,6 +51,9 @@
 #include <WebSocketsClient.h>
 #include <ArduinoJson.h>
 #if CONFIG_IDF_TARGET_ESP32C6
+#include <NimBLEDevice.h>
+#endif
+#if CONFIG_IDF_TARGET_ESP32C6
 #include <hal/spi_ll.h>
 #else
 #include <SPI.h>
@@ -124,6 +127,9 @@ static void redraw(Peer &p);
 static void submit(Peer &p);
 static void terminalBytes(Peer &p,const uint8_t *data,size_t n);
 static void handleControl(Peer &p,const char *data,size_t n);
+static void bleTick();
+static void bleReply(Peer &p,JsonObjectConst req);
+static void bleConsole(Peer &p,char *args);
 static void onFrame(uint8_t *data,size_t n);
 static void event(WStype_t t,uint8_t *data,size_t n);
 static bool hasIP();
@@ -2852,6 +2858,184 @@ static void editCursor(Peer &p,uint8_t key){
   else return;
   if(p.stage==4)redraw(p);
 }
+// BLE hotspot proxy: one explicitly started, bounded passive scan per owner.
+// Only the main loop mutates the owner/session lifecycle. NimBLE callbacks
+// update a fixed RAM table under a short critical section; never touch TTY.
+#if CONFIG_IDF_TARGET_ESP32C6
+static constexpr unsigned BLE_CAP=96, BLE_PAGE=12;
+static constexpr uint32_t BLE_KEEP_MS=30000;
+struct BleObservation {
+  uint8_t key[16];
+  int16_t rssi;
+  uint16_t hits;
+  uint32_t seen;
+  uint8_t services;
+  bool connectable;
+};
+static BleObservation bleRows[BLE_CAP]{};
+static portMUX_TYPE bleMux=portMUX_INITIALIZER_UNLOCKED;
+static unsigned bleCount=0, bleDropped=0;
+static uint32_t bleGeneration=0, bleStarted=0, bleDuration=0, bleFinished=0;
+static uint8_t bleSalt[32]{};
+static char bleOwner[33]{};
+static bool bleAccept=false, bleRunning=false, bleInitialized=false;
+
+class BlePassiveCallbacks final : public NimBLEScanCallbacks {
+  void onResult(const NimBLEAdvertisedDevice *d) override {
+    uint8_t salt[32], digest[32];uint32_t generation;
+    portENTER_CRITICAL(&bleMux);
+    bool accept=bleAccept;generation=bleGeneration;
+    memcpy(salt,bleSalt,sizeof salt);
+    portEXIT_CRITICAL(&bleMux);
+    if(!accept){wipe(salt,sizeof salt);return;}
+    // Address is used only transiently to deduplicate this scan. Neither it
+    // nor the digest, names or advertising payloads are sent or persisted.
+    std::string address=d->getAddress().toString();
+    bool ok=hmac(salt,sizeof salt,address.c_str(),digest);
+    wipe(salt,sizeof salt);
+    if(!ok)return;
+    int signal=d->getRSSI();
+    uint8_t services=d->getServiceUUIDCount();
+    bool connectable=d->isConnectable();
+    uint32_t now=millis();
+    portENTER_CRITICAL(&bleMux);
+    if(bleAccept&&generation==bleGeneration){
+      unsigned i=0;
+      for(;i<bleCount;++i)if(!memcmp(bleRows[i].key,digest,16))break;
+      if(i==bleCount&&bleCount<BLE_CAP){
+        ++bleCount;memcpy(bleRows[i].key,digest,16);
+      }
+      if(i<bleCount){
+        auto &r=bleRows[i];r.rssi=signal;r.seen=now;
+        r.services=services;r.connectable=connectable;
+        if(r.hits<UINT16_MAX)++r.hits;
+      }else if(bleDropped<UINT32_MAX)++bleDropped;
+    }
+    portEXIT_CRITICAL(&bleMux);
+    wipe(digest,sizeof digest);
+  }
+};
+static BlePassiveCallbacks bleCallbacks;
+
+static void bleStop(){
+  portENTER_CRITICAL(&bleMux);bleAccept=false;portEXIT_CRITICAL(&bleMux);
+  if(bleRunning&&bleInitialized)NimBLEDevice::getScan()->stop();
+  if(bleRunning){bleRunning=false;bleFinished=millis();}
+}
+static void bleClear(){
+  bleStop();
+  portENTER_CRITICAL(&bleMux);
+  ++bleGeneration;bleCount=bleDropped=0;
+  wipe(bleRows,sizeof bleRows);wipe(bleSalt,sizeof bleSalt);
+  portEXIT_CRITICAL(&bleMux);
+  memset(bleOwner,0,sizeof bleOwner);bleStarted=bleFinished=bleDuration=0;
+}
+static void bleTick(){
+  if(!bleOwner[0])return;
+  Peer *p=findPeer(bleOwner);
+  if(!p||p->stage!=4||!cfg.locked||!relayReady||!hasIP()){
+    bleClear();return;
+  }
+  uint32_t now=millis();
+  if(bleRunning&&(!NimBLEDevice::getScan()->isScanning()||now-bleStarted>=bleDuration)){
+    bleStop();
+  }
+  if(!bleRunning&&now-bleFinished>=BLE_KEEP_MS)bleClear();
+}
+static const char *bleRequest(Peer &p,JsonObjectConst req,JsonObject out){
+  if(p.stage!=4||p.local||!cfg.locked)return "Locked room authentication required";
+  if(!relayReady||!hasIP())return "Relay not ready";
+  bleTick();
+  if(bleOwner[0]&&strcmp(bleOwner,p.id))return "Scanner busy in another session";
+  const char *op=req["op"]|"";
+  if(!strcmp(op,"start")){
+    if(bleRunning)return "Scan already running";
+    if(!req["seconds"].is<unsigned>())return "Specify seconds (5-60)";
+    unsigned seconds=req["seconds"].as<unsigned>();
+    if(seconds<5||seconds>60)return "Specify seconds (5-60)";
+    if(ESP.getFreeHeap()<72*1024||heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)<16*1024)
+      return "Insufficient free heap for BLE; close other peers";
+    if(!bleInitialized){
+      NimBLEDevice::init("");
+      if(!NimBLEDevice::isInitialized())return "BLE initialization failed";
+      bleInitialized=true;
+      auto *scan=NimBLEDevice::getScan();
+      scan->setScanCallbacks(&bleCallbacks,true);
+      scan->setActiveScan(false);scan->setInterval(160);scan->setWindow(80);
+      scan->setMaxResults(0);
+    }
+    if(ESP.getFreeHeap()<48*1024)return "Insufficient heap after BLE initialization";
+    bleClear();uint8_t salt[32];esp_fill_random(salt,sizeof salt);
+    memcpy(bleOwner,p.id,sizeof bleOwner);bleStarted=millis();bleDuration=seconds*1000u;
+    portENTER_CRITICAL(&bleMux);
+    memcpy(bleSalt,salt,sizeof salt);bleAccept=true;
+    portEXIT_CRITICAL(&bleMux);wipe(salt,sizeof salt);
+    bleRunning=NimBLEDevice::getScan()->start(bleDuration,false);
+    if(!bleRunning){bleClear();return "BLE scan could not start";}
+  }else if(!strcmp(op,"stop")){
+    if(bleOwner[0])bleStop();
+  }else if(!strcmp(op,"clear")){
+    bleClear();
+  }else if(strcmp(op,"status"))return "Unknown BLE operation";
+  unsigned start=0;
+  if(!req["start"].isNull()){
+    if(!req["start"].is<unsigned>())return "Invalid page offset";
+    start=req["start"].as<unsigned>();
+    if(start>BLE_CAP)return "Invalid page offset";
+  }
+  BleObservation page[BLE_PAGE];unsigned total,dropped,count=0;
+  portENTER_CRITICAL(&bleMux);
+  total=bleCount;dropped=bleDropped;
+  for(unsigned i=start;i<total&&count<BLE_PAGE;++i)page[count++]=bleRows[i];
+  portEXIT_CRITICAL(&bleMux);
+  uint32_t now=millis(), elapsed=now-bleStarted;
+  out["running"]=bleRunning;out["scan"]=bleOwner[0]?bleGeneration:0;
+  out["remainingMs"]=bleRunning&&elapsed<bleDuration?bleDuration-elapsed:0;
+  out["total"]=total;out["capacity"]=BLE_CAP;out["dropped"]=dropped;
+  out["start"]=start;out["next"]=start+count<total?start+count:0;
+  JsonArray rows=out["rows"].to<JsonArray>();
+  for(unsigned i=0;i<count;++i){
+    JsonObject row=rows.add<JsonObject>();
+    row["id"]=start+i+1;row["rssi"]=page[i].rssi;row["hits"]=page[i].hits;
+    row["ageMs"]=now-page[i].seen;row["services"]=page[i].services;
+    row["connectable"]=page[i].connectable;
+  }
+  wipe(page,sizeof page);
+  return nullptr;
+}
+#else
+static void bleTick(){}
+static const char *bleRequest(Peer &,JsonObjectConst,JsonObject){return "BLE proxy requires ESP32-C6";}
+#endif
+static void bleReply(Peer &p,JsonObjectConst req){
+  JsonDocument d;JsonObject out=d.to<JsonObject>();
+  out["type"]="ble-result";out["v"]=1;out["id"]=req["id"].as<uint32_t>();
+  const char *error=req["v"]!=1||!req["id"].is<uint32_t>()||!req["id"].as<uint32_t>()?
+    "Invalid BLE request":bleRequest(p,req,out);
+  out["ok"]=!error;if(error)out["error"]=error;
+  static char response[FRAME];size_t size=serializeJson(d,response,sizeof response);
+  if(!d.overflowed()&&size<sizeof response)control(p,response);
+  else control(p,"{\"type\":\"error\",\"code\":\"ble-response\"}");
+}
+static void bleConsole(Peer &p,char *args){
+  JsonDocument req,result;
+  const char *op=gpioWord(args);req["op"]=*op?op:"status";
+  if(!strcmp(op,"start")){
+    const char *s=gpioWord(args);char *end;long seconds=strtol(s,&end,10);
+    if(!*s||*end||seconds<5||seconds>60){output(p,"Use ble start SECONDS (5-60)\r\n");return;}
+    req["seconds"]=(unsigned)seconds;
+  }else if(!strcmp(op,"status")){
+    const char *s=gpioWord(args);if(*s){char *end;long offset=strtol(s,&end,10);
+      if(*end||offset<0||offset>96){output(p,"Use ble status [OFFSET]\r\n");return;}
+      req["start"]=(unsigned)offset;}
+  }
+  if(*gpioWord(args)){output(p,"Unexpected BLE argument.\r\n");return;}
+  const char *err=bleRequest(p,req.as<JsonObjectConst>(),result.to<JsonObject>());
+  if(err){if(output(p,err))output(p,"\r\n");return;}
+  static char text[FRAME];serializeJson(result,text,sizeof text);
+  if(output(p,text))output(p,"\r\n");
+}
+
 static void submit(Peer &p){
   p.line[p.used]=0;
   if(p.stage==3){
@@ -2886,7 +3070,8 @@ static void submit(Peer &p){
       "gpio i2c read ADDR COUNT  |  write ADDR HEX  |  xfer ADDR HEX COUNT\r\n"
       "gpio spi on SCK MOSI MISO CS [HZ] [MODE]  |  xfer HEX  |  off  |  status\r\n"
       "gpio uart on TX RX [BAUD]  |  read COUNT  |  write HEX  |  off  |  status\r\n"
-      "gpio usb status  |  read COUNT  |  write HEX\r\n\r\n"))return;
+      "gpio usb status  |  read COUNT  |  write HEX\r\n"
+      "ble start SECONDS | status [OFFSET] | stop | clear\r\n\r\n"))return;
     gpioRender(p,false,true);if(p.id[0])redraw(p);
     return;
   }
@@ -2901,6 +3086,9 @@ static void submit(Peer &p){
   }
   if(!strncmp(p.line,"gpio",4)&&(p.line[4]==' '||!p.line[4])){
     rememberCommand(p);p.used=0;gpioConsole(p,p.line+4);if(p.id[0]&&!p.gpioInterval)redraw(p);return;
+  }
+  if(!strncmp(p.line,"ble",3)&&(p.line[3]==' '||!p.line[3])){
+    rememberCommand(p);p.used=0;bleConsole(p,p.line+3);if(p.id[0])redraw(p);return;
   }
   if(!strcmp(p.line,"/history")){rememberCommand(p);p.used=0;history(p);if(p.id[0])redraw(p);return;}
   if(!strcmp(p.line,"/who")){rememberCommand(p);p.used=0;for(auto *q:peers)if(q&&q->stage==4&&p.id[0]){char s[40];snprintf(s,sizeof s,"  %s\r\n",q->name);output(p,s);}if(p.id[0])redraw(p);return;}
@@ -2980,6 +3168,7 @@ static void handleControl(Peer &p,const char *data,size_t n){
     return;
   }
   if(!strcmp(type,"gpio")){gpioReply(p,d.as<JsonObjectConst>());return;}
+  if(!strcmp(type,"ble")){bleReply(p,d.as<JsonObjectConst>());return;}
   // Explicitly reject unsupported desktop/file/session operations.
   control(p,"{\"type\":\"error\",\"code\":\"unsupported\",\"message\":\"ESP-TTY supports chat and GPIO\"}");drop(p);
 }
@@ -4701,7 +4890,7 @@ void setup(){
   }else startPortal(false);
 }
 void loop(){
-  reapPeers();saveRoster();
+  bleTick();reapPeers();saveRoster();
   if(!keyHex.length()){delay(1000);return;}
   if(!usbBridge&&Serial.available()){
     char cmd=Serial.read();
