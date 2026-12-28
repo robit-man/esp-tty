@@ -10,7 +10,7 @@ The ESP32 performs the application logic, authentication, cryptography, peer man
 |---|---|---|---|
 | ESP32-C6 / Arduino | [TTY browser client](https://robit-man.github.io/tty/) | TLS WebSocket relay + Noise | LittleFS + NVS |
 
-**Connect to your node:** use a TTY frontend built with the same provider registry as the firmware. For native v22 routes, use the [decentralized transport build](https://github.com/robit-man/tty/tree/decentralized-transport).
+**Connect to your node:** use a TTY frontend built with the same provider registry as the firmware. For native v22 routes, use the current [TTY frontend](https://github.com/robit-man/tty) built with the same registry.
 
 > **Design goal:** the node's identity should survive changes to its physical network, IP address and the location of the frontend. The address is a capability, not a hostname.
 
@@ -84,7 +84,15 @@ The relay multiplexes multiple independent logical peer sessions into the ESP's 
 | Relay | Registration and admission, connection multiplexing, binary forwarding |
 | Wi-Fi / Internet | IP connectivity for the outbound device and browser connections |
 
-The diagrams above describe the legacy TTY/Quick Tunnel route. Firmware v22 can also use native MQTT, NATS, and Nostr brokers. STOMP, Centrifugo, and HTTPS polling are available when enabled in the sketch and configured with compatible providers. The stock sketch uses the [production registry](providers.production.json), with the managed TTY NATS endpoint and independent Nostr relays. The public TTY page includes the matching native firmware routes.
+The diagrams above describe the legacy TTY/Quick Tunnel route. Firmware v22 can also use native MQTT, NATS, and Nostr brokers. STOMP, Centrifugo, and HTTPS polling are available when enabled in the sketch and configured with compatible providers. Both stock sketches use the [independent registry](providers.production.json), synchronized to the checked-in native routes of [TTY](https://github.com/robit-man/tty/blob/main/index.html) and [Quick Tunnel](https://github.com/robit-man/quick-tunnel/blob/main/src/signaling-defaults.json). No managed Pointblank relay is required or selected by default; a hosted frontend that overrides its registry must still include these endpoints.
+
+| Native carrier | Stock endpoints |
+|---|---|
+| MQTT | `wss://broker.emqx.io:8084/mqtt`, `wss://broker.hivemq.com:8884/mqtt` |
+| NATS | `wss://demo.nats.io:8443` |
+| Nostr | `wss://relay.nostr.net/`, `wss://relay.ditto.pub/` |
+
+Public brokers are best-effort, may change policies and can block anonymous or embedded clients. They must be reachable from both the ESP and the browser. The ESP retains one authenticated broker session at a time to limit TLS memory usage; it rotates through the configured carriers after failures and remembers a successful route. Use the serial `r` command to force the next carrier if the remote client's network cannot reach the currently selected one. A carrier switch closes remote sessions, not local configuration or identity. For private deployments, supply multiple mutually reachable, operator-approved brokers in the shared registry instead.
 
 ## Firmware and interpreter
 
@@ -113,9 +121,10 @@ Use the same operator-approved registry JSON for TTY and the ESP build. Generate
 
 ```sh
 python3 configure.py registry.json /tmp/tty-node
+python3 configure.py registry.json /tmp/tty-peripheral --peripheral
 ```
 
-Open the generated `/tmp/tty-node/tty-node.ino`. STOMP, Centrifugo and HTTPS polling are enabled when their routes are configured. SSE uses HTTPS polling on the ESP side. WebRTC signaling and Pkarr discovery use a gateway. The generated ESP firmware uses only the registry's `routes` list. List each approved fallback there, including any optional WebSocket relay as a `relay` route. The shared registry's `legacyRelay` flag controls other clients and does not add a provider to the firmware.
+Open the generated `/tmp/tty-node/tty-node.ino` or `/tmp/tty-peripheral/tty-peripheral.ino`. The stock registry is deliberately limited to the native routes in use by both upstream projects; the additional adapters are compiled in only for explicitly configured compatible providers, rather than inventing new public endpoints or adding unused code to constrained flash. STOMP, Centrifugo and HTTPS polling are enabled when their routes are configured. SSE uses HTTPS polling on the ESP side. WebRTC signaling and Pkarr discovery use a gateway. The generated ESP firmware uses only the registry's `routes` list. List each approved fallback there, including any optional WebSocket relay as a `relay` route. The shared registry's `legacyRelay` flag controls other clients and does not add a provider to the firmware.
 
 ### Smaller TLS trust store
 
@@ -203,7 +212,7 @@ Keyboard arguments are USB HID usage codes and a modifier bitmask. A key command
 
 The profile is stored in NVS. The drive image has its own LittleFS file, separate from node settings and history. Replacing it stages a full image before switching to the new copy, so allow space for two images. Download first if you want a backup of the current drive contents.
 
-For transfers, use Node.js 22 or later and a TTY checkout with its dependencies installed. Set `TTY_REPO` if that checkout is outside the directory containing `esp-tty`. Put the relay key in a local file and set `ESP_TTY_KEY_FILE` to its path. For a protected room, also set `ESP_TTY_PASSWORD_FILE`. `ESP_TTY_ROUTES_FILE` can select the same provider registry used to build the firmware.
+For transfers, use Node.js 22 or later and a TTY checkout with its dependencies installed. Set `TTY_REPO` if that checkout is outside the directory containing `esp-tty`. Put the relay key in a local file and set `ESP_TTY_KEY_FILE` to its path. For a protected room, also set `ESP_TTY_PASSWORD_FILE`. `esp-peripheral.mjs` automatically uses this repository's `providers.production.json`. Override it with `ESP_TTY_ROUTES_FILE` if you use a custom build. Set `ESP_TTY_ROUTES_FILE` explicitly in the separate TTY GPIO MCP server environment; that upstream client otherwise defaults to its ESP-only subset, which may omit the MQTT or NATS carrier the node selected.
 
 ```sh
 node esp-peripheral.mjs status
@@ -432,11 +441,11 @@ This is the implemented TTY chat profile, not a new Internet standard. The relay
 
 ### 1. Host registration
 
-The ESP opens an outbound, certificate-verified TLS WebSocket:
+For the optional legacy relay profile only, the ESP opens an outbound, certificate-verified TLS WebSocket to a configured operator-approved relay (the hostname below is illustrative, not a stock provider):
 
 ```http
 GET /v1/host/{address} HTTP/1.1
-Host: tty-relay.pointblankllc.com
+Host: relay.example.net
 Upgrade: websocket
 Connection: Upgrade
 X-TTY-Registration: {registration}
@@ -458,7 +467,7 @@ The interpreter accepts exactly 64 hex characters (case-insensitive), decodes th
 
 ```http
 GET /v1/resolve HTTP/1.1
-Host: tty.pointblankllc.com
+Host: relay.example.net
 X-TTY-Lookup: {lookup}
 ```
 
@@ -467,7 +476,7 @@ The successful response body is the 64-character lowercase routing address as te
 Next, the browser opens:
 
 ```text
-wss://tty.pointblankllc.com/v1/terminal/{address}
+wss://relay.example.net/v1/terminal/{address}
 ```
 
 Requested WebSocket subprotocols, in order:
@@ -723,6 +732,7 @@ Thirty-two slots are a compile-time upper bound, not a benchmark or guaranteed s
 | TCP/TLS error -9984 | mbedTLS certificate verification failure; check installed core/library, certificate bundle, hostname and clock; do not disable verification |
 | TCP/TLS error -19584 or -19968 | Mbed TLS rejected an elliptic-curve key or signature. With Arduino-ESP32 3.3.13 and later, the node retries the same WebSocket endpoint using ECDHE-RSA with AES-GCM. The certificate chain and hostname still have to verify. The node continues to the next configured provider if the retry fails. |
 | Lookup succeeds but WebSocket fails | Directory mapping may be stale; check exact node registration, admission, Origin policy and reverse-proxy upgrade support |
+| Browser cannot authenticate over any TTY route | Use `s` to inspect the exact active carrier URL, clock and registration. The browser must include that native route; use `r` to force the next carrier if it cannot reach the current one. Verify the key privately. |
 | Noise handshake fails | Wrong key, incompatible handshake implementation or incorrect relay binary forwarding |
 | Connected, but asks for password | Expected for a protected room |
 | Chat storage write failed | Check LittleFS mount, partition size and available flash space |
@@ -730,11 +740,14 @@ Thirty-two slots are a compile-time upper bound, not a benchmark or guaranteed s
 
 Serial commands at 115200 baud:
 
-- `s` — print status.
+- `s` — print status, exact carrier URL, route position, Wi-Fi IP, clock and registration.
+- `r` — force the next configured carrier while upstream Wi-Fi is connected; closes remote sessions and retries without changing the key or Wi-Fi profile.
 - `p` — reopen the setup hotspot and print its name and local URL.
 - `k` — print the private connection key; avoid exposing the output publicly.
 
-**Validation status.** A physical v22 build joined its saved Wi-Fi and preserved its key. Chromium completed a Noise handshake and ran `/who` over NATS, STOMP, and an independent HTTPS mailbox with Pointblank DNS blocked. The HTTPS case used a compact CA bundle. The board rejected a trusted chain with a mismatched name and a certificate from an untrusted issuer, then connected to the approved HTTPS provider. Wi-Fi roaming, peer capacity, and physical tests for the remaining carriers are pending.
+**Current registry validation:** Run `python3 -m unittest discover -s tests -p 'test_transport_registry.py'` and `python3 build_peripheral.py --check`. These verify stock route generation, optional transport flags, and S3 regeneration; they are not live broker or firmware hardware tests. The revised registry still needs ESP32-C6 and ESP32-S3 compile/flash and browser Noise checks against each reachable public provider.
+
+**Prior validation status.** A physical v22 build joined its saved Wi-Fi and preserved its key. Chromium completed a Noise handshake and ran `/who` over NATS, STOMP, and an independent HTTPS mailbox with Pointblank DNS blocked. The HTTPS case used a compact CA bundle. The board rejected a trusted chain with a mismatched name and a certificate from an untrusted issuer, then connected to the approved HTTPS provider. Wi-Fi roaming, peer capacity, and physical tests for the remaining carriers are pending.
 
 With Arduino-ESP32 3.3.13, WebSockets 2.7.2, and ArduinoJson 7.4.3, the filesystem-backed XIAO ESP32-C6 image is **1,288,144 bytes**, leaving **22,576 bytes** in the default 1,310,720-byte app partition. Use that build for in-place updates on the default layout. Check the actual image size, including headers, before uploading a near-capacity build.
 

@@ -2,7 +2,7 @@
 import {once} from 'node:events';
 import {open, readFile, rm} from 'node:fs/promises';
 import {resolve} from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 import {setTimeout as wait} from 'node:timers/promises';
 
 const usage = `Usage: node esp-peripheral.mjs <command>
@@ -11,7 +11,8 @@ const usage = `Usage: node esp-peripheral.mjs <command>
   disk-read FILE | disk-write FILE
   audio capture|play|duplex (16 kHz, signed 16-bit LE mono PCM)
 Set ESP_TTY_KEY_FILE and, when needed, ESP_TTY_PASSWORD_FILE.
-Set TTY_REPO if the tty checkout is not adjacent to esp-tty.`;
+Set TTY_REPO if the tty checkout is not adjacent to esp-tty.
+Set ESP_TTY_ROUTES_FILE to override the stock firmware registry.`;
 
 function command(args) {
   const [action, ...values] = args;
@@ -159,7 +160,11 @@ async function main(args) {
     pathToFileURL(resolve(process.env.TTY_REPO, 'scripts/esp-gpio.mjs')) :
     new URL('../tty/scripts/esp-gpio.mjs', import.meta.url);
   const {EspGpio, espOptions} = await import(clientModule);
-  const client = new EspGpio(await espOptions());
+  // Use the actual stock firmware carriers rather than TTY's ESP-only
+  // subset, which can omit the MQTT/NATS route the node selected.
+  const routesFile = process.env.ESP_TTY_ROUTES_FILE ||
+    fileURLToPath(new URL('./providers.production.json', import.meta.url));
+  const client = new EspGpio(await espOptions({...process.env, ESP_TTY_ROUTES_FILE:routesFile}));
   const request = args => client.request('peripheral', args);
   try {
     const {action, path, direction} = requestArgs;

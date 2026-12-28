@@ -63,9 +63,9 @@ replace('      "gpio usb status  |  read COUNT  |  write HEX\\r\\n\\r\\n"',
         '      "usb status  |  mode serial|hid|drive|audio|off  |  help\\r\\n\\r\\n"')
 replace("else if(plain[0]==1&&p->stage>=3)terminalBytes(*p,plain+1,k-1);",
         "else if(plain[0]==1&&p->stage>=3){if(!peripheralReceive(*p,plain+1,k-1))terminalBytes(*p,plain+1,k-1);}")
-replace('  localLog().println("ESP-TTY: p=reopen setup, s=status, k=private TTY key, b=USB bridge (USB CDC builds).");\n', "")
+replace('  localLog().println("ESP-TTY: p=reopen setup, s=status, r=next carrier, k=private TTY key, b=USB bridge (USB CDC builds).");\n', "")
 replace("  // A reboot invalidates all old transport sessions.", """  peripheralBoot();
-  localLog().println("ESP-TTY: p=reopen setup, s=status, k=private TTY key, b=USB CDC bridge, u=restore serial profile.");
+  localLog().println("ESP-TTY: p=reopen setup, s=status, r=next carrier, k=private TTY key, b=USB CDC bridge, u=restore serial profile.");
   // A reboot invalidates all old transport sessions.""")
 replace("""  if(!usbBridge&&Serial.available()){
     char cmd=Serial.read();

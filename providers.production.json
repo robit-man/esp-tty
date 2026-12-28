@@ -2,16 +2,26 @@
   "legacyRelay": false,
   "routes": [
     {
+      "type": "mqtt",
+      "url": "wss://broker.emqx.io:8084/mqtt"
+    },
+    {
+      "type": "mqtt",
+      "url": "wss://broker.hivemq.com:8884/mqtt"
+    },
+    {
       "type": "nats",
-      "url": "wss://tty.pointblankllc.com/v1/carriers/nats"
+      "url": "wss://demo.nats.io:8443"
     },
     {
       "type": "nostr",
-      "url": "wss://relay.nostr.net/"
+      "url": "wss://relay.nostr.net",
+      "espOnly": true
     },
     {
       "type": "nostr",
-      "url": "wss://bucket.coracle.social/"
+      "url": "wss://relay.ditto.pub",
+      "espOnly": true
     }
   ]
 }
