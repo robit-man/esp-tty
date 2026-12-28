@@ -15,7 +15,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from configure import configure, firmware_routes
+from configure import configure, configure_board_map, firmware_routes
 
 
 class TransportRegistryTests(unittest.TestCase):
@@ -79,6 +79,32 @@ class TransportRegistryTests(unittest.TestCase):
                 self.assertNotIn(r'\"limit\":0,\"since\":', sketch)
                 self.assertIn('routeCacheId="";\n  routeIndex=0;', sketch)
                 self.assertIn("else if(cmd=='r')", sketch)
+
+    def test_pin_map_generation_uses_the_local_variant(self):
+        variant = """
+        static const uint8_t D0 = 0;
+        static const uint8_t D2 = 2;
+        static const uint8_t D10 = 18;
+        static const uint8_t A0 = D0;
+        static const uint8_t LED_BUILTIN = 15;
+        #define LED_BUILTIN LED_BUILTIN
+        """
+        for name, sketch in self.sketches.items():
+            with self.subTest(sketch=name):
+                logical = configure_board_map(sketch, variant)
+                self.assertIn('static_assert(D10==18,', logical)
+                self.assertIn('{{D0,"D0"},{D10,"D10"}}', logical)
+                self.assertNotIn("static_assert(A0==", logical)
+                physical = configure_board_map(sketch, variant, {
+                    "top": "USB-C",
+                    "left": ["D0", "D2"],
+                    "right": ["5V", "D10"],
+                    "extras": ["LED"],
+                })
+                self.assertIn('{{D0,"D0"},{-1,"5V"}}', physical)
+                self.assertIn('generatedMap={"USB-C",generatedRows,2,generatedExtras,1}', physical)
+                with self.assertRaisesRegex(ValueError, "D99"):
+                    configure_board_map(sketch, variant, {"left": ["D99"]})
 
     @unittest.skipUnless(shutil.which("node"), "Node.js not installed")
     def test_peripheral_cli_uses_matching_registry_and_honors_override(self):

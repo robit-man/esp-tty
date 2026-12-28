@@ -158,11 +158,20 @@ Connect in TTY with the node's existing relay key. Use `clear` to clear the term
 | `gpio profile boot NAME` | Apply this profile on future boots. Use `off` to disable auto-apply |
 | `gpio profile delete NAME` | Delete a saved profile |
 | `gpio reset` | Close the GPIO buses, release the live pins, and clear their labels while keeping saved profiles |
-| `sync listen SRC:DST [SRC:DST ...]` | Arm the current board to receive from a controller and display its private sync address |
-| `sync control ADDRESS [once]` | Send the mapped pin states to the listener, continuously or as a one-time copy |
+| `sync listen SRC:DST [SRC:DST ...] [--private] [--password PASS]` | Arm the current board to receive on its TTY address by default |
+| `sync control ADDRESS [once] [--password PASS]` | Send the mapped pin states to the listener, continuously or as a one-time copy |
 | `sync status` / `sync stop` | Show link and clock status or stop syncing |
 
 The Arduino board selection determines the pin map. ESP-TTY displays it alongside the detected chip model. XIAO ESP32-C3, C6, and S3 show the physical header with USB at the top. ESP32, ESP32-C3, C6, S2, and S3 Dev Module targets show a logical map of chip GPIO numbers because header layouts vary. Use a board pad name or a chip GPIO number from the map. ADC1-capable pins support raw 12-bit readings. USB, flash, RF, boot, and other board-reserved signals stay under board control. These are 3.3 V pins. [XIAO ESP32-C6 pinout](https://wiki.seeedstudio.com/xiao_esp32c6_getting_started/) · [ESP32 GPIO capabilities](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/peripherals/gpio.html)
+
+For another ESP32 board, generate a logical map from the selected Arduino core's local variant folder. The generator resolves defined pin aliases and the compiler checks those GPIO values against the actual selected variant.
+
+```sh
+python3 configure.py providers.production.json /tmp/tty-board \
+  --board-variant /path/to/esp32/variants/your_board
+```
+
+For a physical drawing, also pass `--board-layout board.json`. Supply the connector rows from the board maker's pinout or schematic, for example `{"top":"USB-C","left":["D0","D1"],"right":["5V","GND"],"extras":["LED"]}`. The Arduino header provides aliases and GPIO numbers. The layout supplies their placement and power labels. The firmware marks discovered pins outside its existing GPIO command map as view-only.
 
 `gpio mode LED pwm 128` sets a 1 kHz square wave with about 50% high duty. Frequencies can be entered to 0.001 Hz, such as `gpio osc LED square 1234.567 128`. A higher level spends more time with an active-low LED off.
 
@@ -174,11 +183,13 @@ The watch view updates when readings or pin configuration change. Use another te
 
 ### GPIO sync between boards
 
-On the receiving ESP, run `sync listen LED:LED` to allow its `LED` pad to follow the controller's `LED` pad. On the sending ESP, run `gpio osc LED square 1 128` and then `sync control ADDRESS`, using the private sync address printed by the receiver. Both boards must be online on the same MQTT or NATS broker. `sync status` shows the broker, link status, and the listener's clock estimate and round-trip time.
+On the receiving ESP, run `sync listen LED:LED` to allow its `LED` pad to follow the controller's `LED` pad. On the sending ESP, run `gpio osc LED square 1 128` and then `sync control ADDRESS`, using the receiver's usual 64-character TTY address. Pass `--private` to `sync listen` to print a separate address for that link. The listener uses its room password by default if one is configured. To set a dedicated sync password, pass `--password PASS` to both commands. Quote passwords with spaces. Both boards must run firmware that supports the multipath sync protocol.
+
+Sync connects concurrently to the configured MQTT, NATS, and Nostr routes while the TTY session stays on its current broker. Every ready sync route carries the same encrypted update. The receiver uses the freshest authenticated sequence once, even when copies arrive over several routes or an intermediate sequence is lost. `sync status` lists the ready routes, link status, and the listener's clock estimate and round-trip time.
 
 Use one to four explicit mappings, with the source pad first. `D1:D4` copies the source mode and configured output. `D1>D4` samples a digital pin on the controller and drives that level on the listener. For example, the controller can set `gpio mode D1 pullup` for a button. Analog inputs can copy their mode through a `:` mapping. The receiver validates its own pin capabilities and rejects reserved and bus-owned pins. On boards with different wiring, match the electrical polarity of the source and destination loads.
 
-In continuous mode the boards keep the pairing in RAM after TTY closes. A valid update refreshes the receiver's timeout. The receiver restores its prior mapped pin settings after 4.5 seconds without a valid update or on carrier loss, then waits for reconnection. `sync stop` ends the link. Rebooting clears the pairing. `sync control ADDRESS once` applies the configuration and ends the link with the copied GPIO settings active.
+In continuous mode the boards keep the pairing in RAM after TTY closes. A valid update from any route refreshes the receiver's timeout. The receiver restores its prior mapped pin settings after 4.5 seconds without a valid update, then waits for reconnection. `sync stop` ends the link. Rebooting clears the pairing. `sync control ADDRESS once` applies the configuration and ends the link with the copied GPIO settings active.
 
 Continuous square waves up to 100 Hz use a shared phase estimate and locally scheduled edges when both pulse widths fit the software timer's resolution. Use the 1 Hz LED example for a visual check, then disconnect both TTY sessions and watch several cycles. Broker delay asymmetry and board timer jitter bound how closely the edges can align. Use a logic analyzer to measure the skew if timing matters. Faster PWM, very narrow pulses, and shaped waveforms copy their configuration with independent phase.
 

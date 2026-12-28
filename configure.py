@@ -115,6 +115,107 @@ def configure(sketch, routes, ca_bundle=None, sdk_ca_bundle=False):
     return sketch
 
 
+def variant_pins(header):
+    """Read unambiguous GPIO constants from the local Arduino variant."""
+    source = re.sub(r"/\*.*?\*/|//[^\n]*", "", header, flags=re.S)
+    definitions = {}
+    patterns = (
+        r"(?m)^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+([^\n]+)$",
+        r"\b(?:const|constexpr)\s+(?:(?:u?int(?:8|16|32)_t|unsigned|int|auto)\s+)(\w+)\s*=\s*([^;]+);",
+    )
+    for pattern in patterns:
+        for alias, value in re.findall(pattern, source):
+            value = value.strip().strip("()").strip()
+            if value != alias and re.fullmatch(r"(?:0[xX][\da-fA-F]+|\d+|[A-Za-z_]\w*)", value):
+                definitions.setdefault(alias, set()).add(value)
+
+    def resolve(alias):
+        seen = set()
+        while alias.isidentifier():
+            if alias in seen or len(definitions.get(alias, ())) != 1:
+                return None
+            seen.add(alias)
+            alias, = definitions[alias]
+        value = int(alias, 16 if alias.lower().startswith("0x") else 10)
+        return value if 0 <= value < 64 else None
+
+    aliases = r"(?:[DA]\d{1,2}|LED_BUILTIN|RGB_BUILTIN|(?:TX|RX|SDA|SCL|SS|SCK|MOSI|MISO)\d?)"
+    pins = {
+        alias: pin for alias in definitions
+        if re.fullmatch(aliases, alias) and (pin := resolve(alias)) is not None
+    }
+    if not pins:
+        raise ValueError("No unambiguous Arduino GPIO aliases found in the selected variant")
+    return pins
+
+
+def configure_board_map(sketch, header, layout=None):
+    pins = variant_pins(header)
+    used = set()
+
+    def cell(name):
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.+/-]{0,12}", name):
+            raise ValueError("Invalid connector pad name")
+        alias = "LED_BUILTIN" if name == "LED" else name
+        if alias in pins:
+            used.add(alias)
+            return f"{{{alias},{json.dumps(name)}}}"
+        if name in {"", "3V3", "5V", "GND", "VBUS", "VIN", "BAT", "RST", "EN", "NC"}:
+            return f"{{-1,{json.dumps(name)}}}"
+        raise ValueError(f"Connector pad {name} is not defined by the selected Arduino variant")
+
+    if layout is not None:
+        if not isinstance(layout, dict):
+            raise ValueError("A physical pin layout must be a JSON object")
+        top = layout.get("top", "")
+        if not isinstance(top, str) or not re.fullmatch(r"[A-Za-z0-9 -]{0,11}", top):
+            raise ValueError("Invalid connector orientation label")
+        left, right, extras = (layout.get(key, []) for key in ("left", "right", "extras"))
+        if (not all(isinstance(side, list) for side in (left, right, extras))
+                or not 1 <= max(len(left), len(right)) <= 20 or len(extras) > 4):
+            raise ValueError("Use at most 20 physical header rows and four extra pads")
+        top = json.dumps(top)
+    else:
+        labels = []
+        seen = set()
+        def order(name):
+            return (0 if re.fullmatch(r"D\d+", name) else 1 if re.fullmatch(r"A\d+", name) else 2,
+                    re.sub(r"\d+", lambda number: number[0].zfill(2), name))
+
+        for alias in sorted(pins, key=order):
+            if pins[alias] not in seen:
+                seen.add(pins[alias])
+                labels.append("LED" if alias == "LED_BUILTIN" else alias)
+        middle = (len(labels) + 1) // 2
+        left, right, extras = labels[:middle], labels[middle:], []
+        top = "nullptr"
+
+    rows = []
+    for index in range(max(len(left), len(right))):
+        lhs = cell(left[index] if index < len(left) else "")
+        rhs = cell(right[index] if index < len(right) else "")
+        rows.append(f"  {{{lhs},{rhs}}},")
+    extra_cells = [cell(value) for value in extras]
+    guards = [
+        f'static_assert({alias}=={pins[alias]}, "Generated pin map requires the selected Arduino variant");'
+        for alias in sorted(used)
+    ]
+    lines = [*guards, "static constexpr BoardMapRow generatedRows[]={", *rows, "};"]
+    if extra_cells:
+        lines.append("static constexpr BoardMapCell generatedExtras[]={" + ",".join(extra_cells) + "};")
+    extra_ref = "generatedExtras" if extra_cells else "nullptr"
+    lines.extend([
+        f"static constexpr BoardMap generatedMap={{{top},generatedRows,{len(rows)},{extra_ref},{len(extra_cells)}}};",
+        "static constexpr const BoardMap *generatedBoardMap=&generatedMap;",
+    ])
+    begin = "// BEGIN GENERATED BOARD PIN MAP"
+    end = "// END GENERATED BOARD PIN MAP"
+    prefix, found, rest = sketch.partition(begin)
+    if not found or end not in rest:
+        raise ValueError("Missing firmware board pin map markers")
+    return prefix + "\n".join([begin, *lines, end]) + rest.split(end, 1)[1]
+
+
 def asset_bytes(section):
     return bytes(int(token, 16) for token in re.findall(r"0x([0-9a-f]{2})", section))
 
@@ -214,6 +315,8 @@ def main():
     trust.add_argument("--ca-bundle", type=Path, help="use a custom ESP-IDF 5.5 x509_crt_bundle")
     trust.add_argument("--sdk-ca-bundle", action="store_true", help="use the SDK's full CA bundle")
     cli.add_argument("--filesystem-assets", action="store_true", help="load the CA bundle and portal from LittleFS")
+    cli.add_argument("--board-variant", type=Path, help="local Arduino variant folder or pins_arduino.h")
+    cli.add_argument("--board-layout", type=Path, help="optional verified physical connector layout JSON")
     args = cli.parse_args()
     try:
         config = json.loads(args.registry.read_text(encoding="utf-8"))
@@ -225,6 +328,14 @@ def main():
         if args.filesystem_assets and args.sdk_ca_bundle:
             raise ValueError("Use the stock or a custom CA bundle with --filesystem-assets")
         sketch = configure(source.read_text(encoding="utf-8"), firmware_routes(config), ca_bundle, args.sdk_ca_bundle)
+        if args.board_layout and not args.board_variant:
+            raise ValueError("--board-layout requires --board-variant")
+        if args.board_variant:
+            variant = args.board_variant
+            if variant.is_dir():
+                variant /= "pins_arduino.h"
+            layout = json.loads(args.board_layout.read_text(encoding="utf-8")) if args.board_layout else None
+            sketch = configure_board_map(sketch, variant.read_text(encoding="utf-8"), layout)
         args.sketch_directory.mkdir(parents=True, exist_ok=True)
         if args.filesystem_assets:
             sketch, files = filesystem_assets(sketch)
