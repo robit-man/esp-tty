@@ -25,6 +25,9 @@
  */
 #define TTY_TEXT 0 // generator enables for STOMP or Centrifugo
 #define TTY_HTTP 0 // generator enables only for configured HTTPS routes
+#ifndef TTY_BLE
+#define TTY_BLE 1
+#endif
 #include <WiFi.h>
 #if !CONFIG_IDF_TARGET_ESP32S3 || ARDUINO_USB_MODE != 0 || ARDUINO_USB_CDC_ON_BOOT
 #error "peripheral.ino requires ESP32-S3, USB-OTG (TinyUSB), and USB CDC On Boot disabled"
@@ -40,6 +43,13 @@
 #include <freertos/semphr.h>
 #include <atomic>
 #include <algorithm>
+#include <soc/soc_caps.h>
+#if TTY_BLE && SOC_BLE_SUPPORTED && defined(CONFIG_NIMBLE_ENABLED)
+#define TTY_HAS_BLE 1
+#include <BLEDevice.h>
+#include <freertos/queue.h>
+#include <host/ble_hs.h>
+#endif
 #if TTY_HTTP
 #include <WiFiClientSecure.h>
 #endif
@@ -96,6 +106,10 @@ struct Record;
 struct PinSetting;
 struct Oscillator;
 struct PinStore;
+#if TTY_HAS_BLE
+struct BleJob;
+struct BleReply;
+#endif
 
 // Explicit declarations for Arduino IDE 1.x and its auto-prototype pass.
 // Keep all signatures below the includes and the forward-declared types.
@@ -114,7 +128,6 @@ static bool passwordKey(const char *s,const uint8_t *salt,uint8_t out[32]);
 static bool mixHash(uint8_t h[32],const uint8_t *p,size_t n);
 static bool hk(const uint8_t ck[32],const uint8_t *p,size_t n,uint8_t *out,size_t count);
 static bool gcm(bool enc,const uint8_t *key,uint32_t seq,const uint8_t *aad,size_t al,const uint8_t *in,size_t n,uint8_t *out,uint8_t *tag);
-static bool x25519(const uint8_t remote[32],uint8_t pub[32],uint8_t shared[32]);
 static bool noise(Peer &p,const uint8_t *msg,uint8_t reply[48]);
 static void drop(Peer &p,bool notify=true);
 static void peripheralDetach(Peer &p);
@@ -129,6 +142,10 @@ static bool output(Peer &p,const char *s);
 static bool control(Peer &p,const char *s);
 static Print &localLog();
 static bool gpioApply(unsigned i,const PinSetting &next);
+static bool gpioSyncSource(unsigned i);
+static bool gpioSyncOwns(unsigned i);
+static void syncTransportLost();
+static void syncService();
 static bool gpioApplyProfile(const PinSetting *pins);
 static bool gpioSave(const PinStore &next);
 static uint32_t checksum(const Record &r);
@@ -1537,6 +1554,28 @@ static bool gcm(bool enc,const uint8_t *key,uint32_t seq,const uint8_t *aad,size
   if(!r)r=enc?mbedtls_gcm_crypt_and_tag(&g,MBEDTLS_GCM_ENCRYPT,n,nonce,12,aad,al,in,out,16,tag):mbedtls_gcm_auth_decrypt(&g,n,nonce,12,aad,al,tag,16,in,out);
   mbedtls_gcm_free(&g);return r==0;
 }
+static bool x25519KeyPair(uint8_t priv[32],uint8_t pub[32]){
+  mbedtls_ecp_group g;mbedtls_ecp_point q;mbedtls_mpi d;
+  mbedtls_ecp_group_init(&g);mbedtls_ecp_point_init(&q);mbedtls_mpi_init(&d);
+  size_t n=0;int rc=mbedtls_ecp_group_load(&g,MBEDTLS_ECP_DP_CURVE25519);
+  if(!rc)rc=mbedtls_ecp_gen_keypair(&g,&d,&q,rng,nullptr);
+  if(!rc)rc=mbedtls_ecp_point_write_binary(&g,&q,MBEDTLS_ECP_PF_UNCOMPRESSED,&n,pub,32);
+  if(!rc)rc=mbedtls_mpi_write_binary_le(&d,priv,32);
+  mbedtls_ecp_group_free(&g);mbedtls_ecp_point_free(&q);mbedtls_mpi_free(&d);
+  return !rc&&n==32;
+}
+static bool x25519Shared(const uint8_t priv[32],const uint8_t remote[32],uint8_t shared[32]){
+  mbedtls_ecp_group g;mbedtls_ecp_point q;mbedtls_mpi d,z;
+  mbedtls_ecp_group_init(&g);mbedtls_ecp_point_init(&q);mbedtls_mpi_init(&d);mbedtls_mpi_init(&z);
+  int rc=mbedtls_ecp_group_load(&g,MBEDTLS_ECP_DP_CURVE25519);
+  if(!rc)rc=mbedtls_ecp_point_read_binary(&g,&q,remote,32);
+  if(!rc)rc=mbedtls_mpi_read_binary_le(&d,priv,32);
+  if(!rc)rc=mbedtls_ecdh_compute_shared(&g,&z,&q,&d,rng,nullptr);
+  if(!rc)rc=mbedtls_mpi_write_binary_le(&z,shared,32);
+  uint8_t zero[32]{};
+  mbedtls_ecp_group_free(&g);mbedtls_ecp_point_free(&q);mbedtls_mpi_free(&d);mbedtls_mpi_free(&z);
+  return !rc&&!equal(shared,zero,32);
+}
 static bool x25519(const uint8_t remote[32],uint8_t pub[32],uint8_t shared[32]){
   mbedtls_ecp_group g;mbedtls_ecp_point q,r;mbedtls_mpi d,z;
   mbedtls_ecp_group_init(&g);mbedtls_ecp_point_init(&q);mbedtls_ecp_point_init(&r);mbedtls_mpi_init(&d);mbedtls_mpi_init(&z);
@@ -1550,18 +1589,34 @@ static bool x25519(const uint8_t remote[32],uint8_t pub[32],uint8_t shared[32]){
   uint8_t zero[32]{};bool ok=!rc&&!equal(shared,zero,32);
   mbedtls_mpi_free(&z);mbedtls_mpi_free(&d);mbedtls_ecp_point_free(&r);mbedtls_ecp_point_free(&q);mbedtls_ecp_group_free(&g);return ok;
 }
-static bool noise(Peer &p,const uint8_t *msg,uint8_t reply[48]){
-  uint8_t ck[32]{},h[32],o[96],shared[32]{},dummy=0,tag[16];
-  const char *proto="Noise_NNpsk0_25519_AESGCM_SHA256", *prologue="tty-websocket-v2";
-  memcpy(ck,proto,strlen(proto));memcpy(h,ck,32);memcpy(tag,msg+32,16);
-  bool ok=mixHash(h,(const uint8_t*)prologue,strlen(prologue))&&hk(ck,psk,32,o,3);
+static bool noiseFirst(const char *prologue,const uint8_t *key,bool write,uint8_t msg[48],uint8_t ck[32],uint8_t h[32]){
+  static constexpr char protocol[]="Noise_NNpsk0_25519_AESGCM_SHA256";
+  uint8_t o[96],dummy=0;
+  static_assert(sizeof protocol-1==32,"Noise protocol name size");
+  memcpy(ck,protocol,32);memcpy(h,ck,32);
+  bool ok=mixHash(h,(const uint8_t*)prologue,strlen(prologue))&&hk(ck,key,32,o,3);
   if(ok){memcpy(ck,o,32);ok=mixHash(h,o+32,32)&&mixHash(h,msg,32)&&hk(ck,msg,32,o,2);}
-  if(ok){memcpy(ck,o,32);ok=gcm(false,o+32,0,h,32,&dummy,0,&dummy,tag)&&mixHash(h,msg+32,16);}
-  if(ok)ok=x25519(msg,reply,shared)&&mixHash(h,reply,32)&&hk(ck,reply,32,o,2);
+  if(ok){memcpy(ck,o,32);ok=gcm(write,o+32,0,h,32,&dummy,0,&dummy,msg+32)&&mixHash(h,msg+32,16);}
+  wipe(o,sizeof o);return ok;
+}
+static bool noiseSecond(bool write,uint8_t msg[48],uint8_t ck[32],uint8_t h[32],const uint8_t shared[32],uint8_t keys[64]){
+  uint8_t o[64],dummy=0;
+  bool ok=mixHash(h,msg,32)&&hk(ck,msg,32,o,2);
   if(ok){memcpy(ck,o,32);ok=hk(ck,shared,32,o,2);}
-  if(ok){memcpy(ck,o,32);ok=gcm(true,o+32,0,h,32,&dummy,0,&dummy,reply+32)&&hk(ck,nullptr,0,o,2);}
-  if(ok){memcpy(p.rx,o,32);memcpy(p.tx,o+32,32);p.ri=p.ti=0;}
-  wipe(ck,sizeof ck);wipe(o,sizeof o);wipe(shared,sizeof shared);return ok;
+  if(ok){memcpy(ck,o,32);ok=gcm(write,o+32,0,h,32,&dummy,0,&dummy,msg+32)&&hk(ck,nullptr,0,keys,2);}
+  wipe(o,sizeof o);return ok;
+}
+static bool noiseRespond(const char *prologue,const uint8_t *key,const uint8_t *msg,uint8_t reply[48],uint8_t keys[64]){
+  uint8_t ck[32],h[32],first[48],shared[32];
+  memcpy(first,msg,sizeof first);
+  bool ok=noiseFirst(prologue,key,false,first,ck,h)&&x25519(first,reply,shared)&&noiseSecond(true,reply,ck,h,shared,keys);
+  wipe(ck,sizeof ck);wipe(shared,sizeof shared);return ok;
+}
+static bool noise(Peer &p,const uint8_t *msg,uint8_t reply[48]){
+  uint8_t keys[64];
+  bool ok=noiseRespond("tty-websocket-v2",psk,msg,reply,keys);
+  if(ok){memcpy(p.rx,keys,32);memcpy(p.tx,keys+32,32);p.ri=p.ti=0;}
+  wipe(keys,sizeof keys);return ok;
 }
 
 // All socket callbacks and filesystem writes run on Arduino's loop task.
@@ -2233,6 +2288,8 @@ struct Oscillator {
 static Oscillator gpioOscillators[gpioCount]{};
 static uint8_t gpioChannels[gpioCount]{}, gpioTimers[gpioCount]{};
 static uint64_t gpioWaveNext[gpioCount]{};
+static int64_t gpioWaveOffset[gpioCount]{};
+static bool gpioWaveAligned[gpioCount]{};
 
 static ledc_mode_t gpioSpeed(unsigned i){return (ledc_mode_t)((gpioChannels[i]-1)/SOC_LEDC_CHANNEL_NUM);}
 static ledc_channel_t gpioChannel(unsigned i){return (ledc_channel_t)((gpioChannels[i]-1)%SOC_LEDC_CHANNEL_NUM);}
@@ -2343,7 +2400,10 @@ static void gpioWaveTick(void*){
     if(!plan.tickUs||at<gpioWaveNext[i])continue;
     const auto &pin=pinSettings[i];
     const uint64_t frequency=gpioSignalFrequency(pin);
-    const uint64_t elapsed=((at%gpioPhasePeriod)*frequency)%gpioPhasePeriod;
+    const int64_t period=gpioPhasePeriod;
+    int64_t phaseTime=(int64_t(at%gpioPhasePeriod)+gpioWaveOffset[i]%period)%period;
+    if(phaseTime<0)phaseTime+=gpioPhasePeriod;
+    const uint64_t elapsed=(uint64_t(phaseTime)*frequency)%gpioPhasePeriod;
     unsigned duty;
     if(pin.wave==WaveSquare){
       const uint64_t high=pin.level*gpioPhasePeriod/255;
@@ -2441,8 +2501,19 @@ static bool gpioDrive(unsigned i,const PinSetting &next,const Oscillator &plan){
   const uint8_t mode=next.mode==PinPWM?(uint8_t)PinOut:next.mode;
   return gpioDigitalConfig(pin,mode);
 }
-static bool gpioApply(unsigned i,const PinSetting &next){
-  const Oscillator plan=gpioPlan(next);
+static bool gpioSyncTimed(const PinSetting &pin){
+  if(pin.mode!=PinPWM||pin.wave!=WaveSquare||pin.level==0||pin.level==255)return false;
+  const uint64_t frequency=gpioSignalFrequency(pin);
+  return frequency<=100000&&gpioPhasePeriod*min(unsigned(pin.level),255u-pin.level)>=
+    2ULL*gpioMinimumTick()*255*frequency;
+}
+static bool gpioApplyTimed(unsigned i,const PinSetting &next,bool clocked,int64_t offset){
+  Oscillator plan=gpioPlan(next);
+  const bool aligned=clocked&&gpioSyncTimed(next)&&plan.bits;
+  if(aligned){
+    const uint64_t edgeUs=gpioPhasePeriod*min(unsigned(next.level),255u-next.level)/(255*gpioSignalFrequency(next));
+    plan={0,(uint32_t)max(uint64_t(gpioMinimumTick()),min(500ULL,edgeUs/2)),2,1};
+  }
   if(next.mode==PinPWM&&!plan.bits)return false;
   if(plan.tickUs&&!gpioPrepareWaveTimer())return false;
   if(gpioWaveLock)xSemaphoreTake(gpioWaveLock,portMAX_DELAY);
@@ -2455,10 +2526,12 @@ static bool gpioApply(unsigned i,const PinSetting &next){
   }
   if(ok){
     pinSettings[i]=next;
+    gpioWaveOffset[i]=offset;
+    gpioWaveAligned[i]=aligned;
   }else{
     if(!gpioDrive(i,current,old)){
       gpioReleasePwm(i);gpioDigitalConfig((gpio_num_t)gpioPins[i],PinOff);
-      pinSettings[i]={};gpioOscillators[i]={};
+      pinSettings[i]={};gpioOscillators[i]={};gpioWaveOffset[i]=0;gpioWaveAligned[i]=false;
     }else{
       gpioOscillators[i]=old;
       if(old.divider&&!old.tickUs)gpioWriteDuty(i,current.level);
@@ -2469,6 +2542,9 @@ static bool gpioApply(unsigned i,const PinSetting &next){
   if(gpioOscillators[i].tickUs)gpioWaveTick(nullptr);
   gpioScheduleWaves();
   return ok;
+}
+static bool gpioApply(unsigned i,const PinSetting &next){
+  return gpioApplyTimed(i,next,gpioSyncSource(i),0);
 }
 static bool gpioApplySet(const PinSetting *pins){
   // Release channels before enabling other pins from the saved profile.
@@ -2554,17 +2630,18 @@ static const char *gpioPad(unsigned i,char *name){
   else snprintf(name,7,"GPIO%u",gpioPins[i]);
   return name;
 }
+static int gpioNamedPin(const char *name){
+  for(unsigned i=0;i<gpioCount;i++){
+    char pad[7],raw[8];
+    snprintf(raw,sizeof raw,"GPIO%u",gpioPins[i]);
+    if(!strcasecmp(name,gpioPad(i,pad))||!strcasecmp(name,raw)||!strcmp(name,raw+4))return i;
+  }
+  return -1;
+}
 static int gpioLookup(JsonVariantConst pin){
   if(pin.is<int>()){
     for(unsigned i=0;i<gpioCount;i++)if(gpioPins[i]==pin.as<int>())return i;
-  }else{
-    const char *name=pin|"";
-    for(unsigned i=0;i<gpioCount;i++){
-      char pad[7],raw[8];
-      snprintf(raw,sizeof raw,"GPIO%u",gpioPins[i]);
-      if(!strcasecmp(name,gpioPad(i,pad))||!strcasecmp(name,raw)||!strcmp(name,raw+4))return i;
-    }
-  }
+  }else return gpioNamedPin(pin|"");
   return -1;
 }
 
@@ -2819,7 +2896,7 @@ static const char *gpioBusStart(unsigned b,JsonObjectConst req){
     const int i=gpioLookup(req[busPins[b][j]]);
     const bool input=(b==BusSPI&&j==2)||(b==BusUART&&j==1);
     if(i<0||!gpioModeAllowed(i,input?PinIn:PinOut))return "Unknown or unavailable bus pin";
-    if(pinSettings[i].mode!=PinOff||gpioBusForPin(i)>=0)return "Bus pin in use. Release it first.";
+    if(pinSettings[i].mode!=PinOff||gpioBusForPin(i)>=0||gpioSyncOwns(i))return "Bus pin in use. Release it first.";
     for(unsigned k=0;k<j;k++)if(next.pins[k]==i)return "Choose distinct bus pins";
     next.pins[j]=i;pins[j]=gpioPins[i];
   }
@@ -3020,6 +3097,7 @@ static const char *gpioProfileCommand(JsonObjectConst req,JsonObject out,const c
     }else{
       if(slot==gpioProfiles)return "Profile not found";
       if(use){
+        for(unsigned i=0;i<gpioCount;i++)if(gpioSyncOwns(i))return "Stop GPIO sync before applying a profile";
         for(unsigned i=0;i<gpioCount;i++)if(next.entries[slot].pins[i].mode!=PinOff&&gpioBusForPin(i)>=0)
           return "Profile uses an active bus pin";
         if(!gpioApplyProfile(next.entries[slot].pins))return "Could not apply GPIO profile";
@@ -3051,12 +3129,14 @@ static const char *gpioCommand(JsonObjectConst req,JsonObject out){
     return nullptr;
   }
   if(!strcmp(op,"reset")){
+    for(unsigned i=0;i<gpioCount;i++)if(gpioSyncOwns(i))return "Stop GPIO sync before resetting pins";
     for(int bus=BusUART;bus>=BusI2C;bus--)if(const char *error=gpioBusStop(bus))return error;
     return gpioApplyProfile(nullptr)?nullptr:"Could not reset GPIO";
   }
   if(!strncmp(op,"profile",7))return gpioProfileCommand(req,out,op);
   int i=gpioLookup(req["pin"]);
   if(i<0)return "Unknown pin. Run pinmap for this board.";
+  if(gpioSyncOwns(i)&&strcmp(op,"read"))return "Pin belongs to active GPIO sync";
   if(gpioBusForPin(i)>=0){
     if(!strcmp(op,"read")){gpioPin(i,out,true);return nullptr;}
     if(strcmp(op,"label"))return "Pin belongs to an active bus";
@@ -3196,6 +3276,647 @@ static char *gpioWord(char *&rest){
   if(*rest)*rest++=0;
   return word;
 }
+
+// One ESP-to-ESP link, independent of terminal peers. Each listener issues a
+// random sync address and grants it only the pin mappings entered locally.
+enum SyncMode : uint8_t { SyncOff, SyncListen, SyncControl };
+enum SyncMessage : uint8_t { SyncOpen=1, SyncAccept, SyncSelect, SyncPins, SyncAck, SyncClose };
+static constexpr unsigned syncMaxPins=4, syncNameSize=8, syncPinSize=11, syncTimeSize=8;
+static constexpr uint32_t syncInterval=750, syncTimeout=4500;
+static constexpr char syncPrologue[]="esp-tty-gpio-sync-v1";
+struct SyncMap {
+  char source[syncNameSize];
+  uint8_t pin;
+  bool sample;
+  PinSetting before;
+};
+struct SyncSession {
+  uint8_t rx[32],tx[32],priv[32],ck[32],hash[32];
+  uint8_t stage,result;
+  uint32_t rxSeq,txSeq,last,next,bestAt;
+  uint64_t t0,t1,rtt;
+  int64_t offset;
+  bool applied,selected,acknowledged,clock;
+};
+static struct {
+  SyncMap map[syncMaxPins];
+  SyncSession session;
+  uint8_t key[32],count;
+  SyncMode mode;
+  bool once,restoreFailed;
+  const char *detail;
+  String inputTopic,outputTopic;
+} gpioSync;
+static String syncSubscription;
+static uint16_t syncPacketId=1,syncPending;
+static uint32_t syncSubscribeAt;
+
+static bool gpioSyncOwns(unsigned i){
+  if(gpioSync.mode==SyncListen)
+    for(unsigned j=0;j<gpioSync.count;j++)if(gpioSync.map[j].pin==i)return true;
+  return false;
+}
+static bool gpioSyncSource(unsigned i){
+  if(gpioSync.mode==SyncControl&&!gpioSync.once&&gpioSync.session.selected)
+    for(unsigned j=0;j<gpioSync.count;j++)if(gpioSync.map[j].pin==i&&!gpioSync.map[j].sample)return true;
+  return false;
+}
+static bool syncSamePin(const PinSetting &a,const PinSetting &b){
+  return a.mode==b.mode&&a.level==b.level&&a.wave==b.wave&&a.milliHz==b.milliHz;
+}
+static void syncRestorePins(){
+  if(!gpioSync.session.applied)return;
+  for(unsigned j=0;j<gpioSync.count;j++){
+    auto &map=gpioSync.map[j];
+    if(!syncSamePin(pinSettings[map.pin],map.before)||gpioWaveAligned[map.pin]){
+      if(!gpioApply(map.pin,map.before)){
+        gpioSync.restoreFailed=true;
+        gpioApply(map.pin,PinSetting{});
+      }
+    }
+  }
+  gpioSync.session.applied=false;
+}
+static void syncResetSession(bool restore=true){
+  if(gpioSync.mode==SyncListen&&restore)syncRestorePins();
+  if(gpioSync.mode==SyncControl&&gpioSync.session.selected){
+    gpioSync.session.selected=false;
+    for(unsigned j=0;j<gpioSync.count;j++){
+      auto &map=gpioSync.map[j];
+      if(!gpioSync.once&&!map.sample&&gpioWaveAligned[map.pin]&&gpioBusForPin(map.pin)<0&&
+         !gpioApply(map.pin,pinSettings[map.pin]))gpioSync.restoreFailed=true;
+    }
+    gpioSync.count=0;
+  }
+  wipe(&gpioSync.session,sizeof gpioSync.session);
+  gpioSync.session.next=millis()+syncInterval;
+}
+static void syncTransportLost(){
+  if(gpioSync.mode!=SyncOff)syncResetSession();
+  syncSubscription="";
+  syncPending=0;
+  syncSubscribeAt=millis();
+}
+static void syncDisarm(bool restore=true){
+  syncResetSession(restore);
+  wipe(gpioSync.key,sizeof gpioSync.key);
+  gpioSync.inputTopic="";gpioSync.outputTopic="";
+  gpioSync.count=0;
+  gpioSync.mode=SyncOff;
+}
+static void syncU64(uint8_t *out,uint64_t value){
+  for(int i=7;i>=0;i--){out[i]=value;value>>=8;}
+}
+static uint64_t syncU64(const uint8_t *in){
+  uint64_t value=0;
+  for(unsigned i=0;i<8;i++)value=(value<<8)|in[i];
+  return value;
+}
+static bool syncCarrier(){
+  return relayReady&&(ROUTES[routeIndex].kind==MQTT_ROUTE||ROUTES[routeIndex].kind==NATS_ROUTE);
+}
+static bool syncPublish(const uint8_t *frame,size_t n){
+  const String &topic=gpioSync.outputTopic;
+  if(!syncCarrier()||!topic.length())return false;
+  uint8_t packet[192];
+  size_t p=0;
+  if(ROUTES[routeIndex].kind==MQTT_ROUTE){
+    p=mqttString(packet,topic);
+    if(p+n>sizeof packet)return false;
+    memcpy(packet+p,frame,n);
+    return mqttSend(0x30,packet,p+n);
+  }
+  String header="PUB "+topic+" "+String((unsigned)n)+"\r\n";
+  p=header.length();
+  if(p+n+2>sizeof packet)return false;
+  memcpy(packet,header.c_str(),p);memcpy(packet+p,frame,n);
+  packet[p+n]='\r';packet[p+n+1]='\n';
+  return brokerSend(packet,p+n+2);
+}
+static bool syncRouteSubscription(const String &topic,bool subscribe){
+  if(ROUTES[routeIndex].kind==NATS_ROUTE)
+    return natsLine(subscribe?"SUB "+topic+" 2\r\n":String("UNSUB 2\r\n"));
+  if(++syncPacketId<2)syncPacketId=2;
+  uint8_t body[112]={uint8_t(syncPacketId>>8),uint8_t(syncPacketId)};
+  size_t len=2+mqttString(body+2,topic);
+  if(subscribe)body[len++]=0;
+  if(!mqttSend(subscribe?0x82:0xa2,body,len))return false;
+  if(subscribe)syncPending=syncPacketId;
+  return true;
+}
+static bool syncSend(uint8_t kind,const uint8_t *body,size_t n){
+  uint8_t frame[1+3*syncTimeSize+1+syncMaxPins*syncPinSize+16];
+  auto &s=gpioSync.session;
+  if(n>sizeof frame-17||s.txSeq==UINT32_MAX)return false;
+  frame[0]=kind;
+  if(!gcm(true,s.tx,s.txSeq,frame,1,body,n,frame+1,frame+1+n)||!syncPublish(frame,1+n+16))return false;
+  ++s.txSeq;
+  return true;
+}
+static bool syncRead(const uint8_t *frame,size_t n,uint8_t *body){
+  auto &s=gpioSync.session;
+  uint8_t tag[16];
+  if(n<17||s.rxSeq==UINT32_MAX)return false;
+  memcpy(tag,frame+n-16,16);
+  if(!gcm(false,s.rx,s.rxSeq,frame,1,frame+1,n-17,body,tag))return false;
+  ++s.rxSeq;
+  return true;
+}
+static void syncSendSelect(){
+  uint8_t body[syncTimeSize+syncMaxPins*(syncNameSize+1)]{};
+  auto &s=gpioSync.session;
+  s.t0=esp_timer_get_time();
+  syncU64(body,s.t0);
+  for(unsigned j=0;j<gpioSync.count;j++){
+    auto *row=body+syncTimeSize+j*(syncNameSize+1);
+    memcpy(row,gpioSync.map[j].source,syncNameSize);
+    row[syncNameSize]=gpioSync.map[j].sample;
+  }
+  if(!syncSend(SyncSelect,body,syncTimeSize+gpioSync.count*(syncNameSize+1)))syncResetSession();
+}
+static bool syncSelectPins(const uint8_t *data,size_t len){
+  if(len<=syncTimeSize||(len-syncTimeSize)%(syncNameSize+1))return false;
+  const unsigned count=(len-syncTimeSize)/(syncNameSize+1);
+  if(count>syncMaxPins)return false;
+  for(unsigned j=0;j<count;j++){
+    const auto *row=data+syncTimeSize+j*(syncNameSize+1);
+    if(row[syncNameSize-1]||row[syncNameSize]>1)return false;
+    int pin=gpioSupported?gpioNamedPin((const char*)row):-1;
+    if(pin<0||gpioReserved(pin)||gpioBusForPin(pin)>=0)return false;
+    gpioSync.map[j].pin=pin;
+    gpioSync.map[j].sample=row[syncNameSize];
+  }
+  gpioSync.count=count;
+  gpioSync.session.selected=true;
+  for(unsigned j=0;j<count;j++){
+    auto &map=gpioSync.map[j];
+    if(!gpioSync.once&&!map.sample&&gpioSyncTimed(pinSettings[map.pin])&&!gpioApply(map.pin,pinSettings[map.pin]))return false;
+  }
+  return true;
+}
+static void syncMeasureClock(const uint8_t *body,uint64_t arrived){
+  auto &s=gpioSync.session;
+  const uint64_t sent=syncU64(body),received=syncU64(body+8),replied=syncU64(body+16);
+  if(sent!=s.t0||sent>arrived||received>replied||replied-received>arrived-sent||
+     replied>INT64_MAX||arrived-sent>uint64_t(syncTimeout)*1000)return;
+  const uint64_t delayUs=arrived-sent-(replied-received);
+  // Prefer the least queued sample, then allow a new estimate as clocks drift.
+  if(!s.clock||delayUs<=s.rtt||millis()-s.bestAt>=15000){
+    s.offset=(int64_t(received)-int64_t(sent))/2+(int64_t(replied)-int64_t(arrived))/2;
+    s.rtt=delayUs;s.bestAt=millis();s.clock=true;
+  }
+}
+static void syncSendPins(){
+  auto &s=gpioSync.session;
+  uint8_t body[3*syncTimeSize+1+syncMaxPins*syncPinSize]{};
+  syncU64(body,s.t0);syncU64(body+8,s.t1);
+  body[24]=gpioSync.once;
+  for(unsigned j=0;j<gpioSync.count;j++){
+    const auto &map=gpioSync.map[j];
+    auto *row=body+25+j*syncPinSize;
+    const auto &pin=pinSettings[map.pin];
+    if(gpioBusForPin(map.pin)>=0){row[0]=255;continue;}
+    if(map.sample){
+      if(pin.mode==PinOff||pin.mode==PinAnalog||pin.mode==PinPWM){row[0]=255;continue;}
+      const int input=gpioValue(map.pin);
+      row[0]=input<0?255:PinOut;
+      row[1]=input>0;
+    }else{
+      row[0]=pin.mode;row[1]=gpioOutput(pin.mode)?pin.level:0;
+      if(pin.mode==PinPWM){
+        row[2]=pin.wave|(gpioWaveAligned[map.pin]?0x80:0);
+        syncU64(row+3,gpioSignalFrequency(pin));
+      }
+    }
+  }
+  syncU64(body+16,esp_timer_get_time());
+  if(!syncSend(SyncPins,body,25+gpioSync.count*syncPinSize))syncResetSession();
+  else s.next=millis()+syncInterval;
+}
+static uint8_t syncApplyPins(const uint8_t *body,bool once){
+  auto &s=gpioSync.session;
+  PinSetting desired[syncMaxPins]{};
+  bool phase[syncMaxPins]{};
+  for(unsigned j=0;j<gpioSync.count;j++){
+    const auto &map=gpioSync.map[j];
+    const auto *row=body+j*syncPinSize;
+    auto &pin=desired[j];
+    pin=pinSettings[map.pin];
+    pin.mode=row[0];pin.level=row[1];pin.wave=row[2]&0x7f;pin.milliHz=syncU64(row+3);
+    if(gpioBusForPin(map.pin)>=0||!gpioModeAllowed(map.pin,pin.mode)||
+       (pin.mode==PinPWM?(pin.wave>WaveSaw||!pin.milliHz||!gpioPlan(pin).bits):
+         (row[2]||pin.milliHz||pin.level>(gpioOutput(pin.mode)?1u:0u))))return 1;
+    phase[j]=!once&&(row[2]&0x80)&&gpioSyncTimed(pin);
+    if(phase[j]&&!s.clock)return 2;
+  }
+  s.applied=true;
+  for(unsigned j=0;j<gpioSync.count;j++){
+    const auto pin=gpioSync.map[j].pin;
+    const bool align=phase[j];
+    if(syncSamePin(pinSettings[pin],desired[j])&&gpioWaveAligned[pin]==align){
+      if(align&&gpioWaveOffset[pin]!=s.offset){
+        xSemaphoreTake(gpioWaveLock,portMAX_DELAY);
+        gpioWaveOffset[pin]=s.offset;gpioWaveNext[pin]=0;
+        xSemaphoreGive(gpioWaveLock);
+      }
+      continue;
+    }
+    if(!gpioApplyTimed(pin,desired[j],align,align?s.offset:0))return 3;
+  }
+  return 0;
+}
+static void syncReceive(const uint8_t *frame,size_t n){
+  if(!gpioSync.mode||!n)return;
+  auto &s=gpioSync.session;
+  const uint8_t kind=frame[0];
+  const auto arrived=esp_timer_get_time();
+  if(kind==SyncOpen&&gpioSync.mode==SyncListen&&!s.stage&&n==49){
+    uint8_t reply[49]={SyncAccept},keys[64];
+    if(noiseRespond(syncPrologue,gpioSync.key,frame+1,reply+1,keys)&&syncPublish(reply,sizeof reply)){
+      memcpy(s.rx,keys,32);memcpy(s.tx,keys+32,32);s.stage=2;s.last=millis();
+      syncSendSelect();
+    }
+    wipe(keys,sizeof keys);
+    return;
+  }
+  if(kind==SyncAccept&&gpioSync.mode==SyncControl&&s.stage==1&&n==49){
+    uint8_t reply[48],keys[64],shared[32],ck[32],h[32];
+    memcpy(reply,frame+1,sizeof reply);memcpy(ck,s.ck,32);memcpy(h,s.hash,32);
+    if(x25519Shared(s.priv,reply,shared)&&noiseSecond(false,reply,ck,h,shared,keys)){
+      memcpy(s.tx,keys,32);memcpy(s.rx,keys+32,32);s.stage=2;s.last=millis();
+      wipe(s.priv,32);wipe(s.ck,32);wipe(s.hash,32);
+    }
+    wipe(keys,sizeof keys);wipe(shared,sizeof shared);wipe(ck,sizeof ck);
+    return;
+  }
+  uint8_t body[3*syncTimeSize+1+syncMaxPins*syncPinSize];
+  if(s.stage!=2||n<17||n-17>sizeof body||!syncRead(frame,n,body))return;
+  const size_t len=n-17;
+  if(kind==SyncClose&&len==0){syncDisarm();return;}
+  if(gpioSync.mode==SyncControl){
+    if(kind==SyncSelect&&!s.selected){
+      if(!syncSelectPins(body,len)){
+        gpioSync.detail="Source pin unavailable";
+        syncSend(SyncClose,body,0);
+        syncDisarm();
+        return;
+      }
+      s.last=millis();
+      s.t0=syncU64(body);s.t1=arrived;s.next=millis();
+    }else if(kind==SyncAck&&s.selected&&len==9){
+      s.last=millis();
+      s.acknowledged=true;
+      s.result=body[0];
+      s.t0=syncU64(body+1);s.t1=arrived;
+      if(gpioSync.once&&!s.result){syncDisarm();gpioSync.detail="Snapshot applied";}
+    }
+  }else if(kind==SyncPins&&len==25+gpioSync.count*syncPinSize&&body[24]<=1){
+    s.last=millis();
+    syncMeasureClock(body,arrived);
+    const bool once=body[24];
+    const auto result=syncApplyPins(body+25,once);
+    if(result)syncRestorePins();
+    s.result=result;
+    uint8_t ack[9]={result};s.t0=esp_timer_get_time();syncU64(ack+1,s.t0);
+    if(!syncSend(SyncAck,ack,sizeof ack))syncResetSession();
+    else if(once&&!result){syncDisarm(false);gpioSync.detail="Snapshot applied";}
+  }
+  wipe(body,sizeof body);
+}
+static void syncService(){
+  if(!syncCarrier())return;
+  const auto &desired=gpioSync.inputTopic;
+  const uint32_t now=millis();
+  if(syncPending&&(int32_t)(now-syncSubscribeAt)>=0){
+    if(syncSubscription.length()&&!syncRouteSubscription(syncSubscription,false))return;
+    syncTransportLost();
+  }
+  if(desired!=syncSubscription){
+    if((int32_t)(now-syncSubscribeAt)<0)return;
+    if(syncSubscription.length()&&!syncRouteSubscription(syncSubscription,false))return;
+    syncSubscription="";syncPending=0;
+    if(desired.length()&&syncRouteSubscription(desired,true)){
+      syncSubscription=desired;
+      syncSubscribeAt=millis()+(syncPending?syncTimeout:0);
+    }else syncSubscribeAt=millis()+syncInterval;
+  }
+  if(!gpioSync.mode||syncPending||!syncSubscription.length())return;
+  auto &s=gpioSync.session;
+  if(s.stage&&now-s.last>=syncTimeout)syncResetSession();
+  if(gpioSync.mode!=SyncControl||(int32_t)(now-s.next)<0)return;
+  if(!s.stage){
+    uint8_t frame[49]={SyncOpen};
+    s.next=now+syncInterval;
+    if(x25519KeyPair(s.priv,frame+1)&&noiseFirst(syncPrologue,gpioSync.key,true,frame+1,s.ck,s.hash)&&
+       syncPublish(frame,sizeof frame)){s.stage=1;s.last=now;}
+  }else if(s.stage==2&&s.selected)syncSendPins();
+}
+
+static void syncConsole(Peer &p,char *args){
+  const char *action=gpioWord(args);
+  if(!strcmp(action,"status")&&!*gpioWord(args)){
+    char status[256];
+    const auto &s=gpioSync.session;
+    const char *result=s.result==1?"pin configuration rejected":s.result==2?"waiting for clock estimate":
+      s.result==3?"pin apply failed":gpioSync.detail?gpioSync.detail:"ready";
+    snprintf(status,sizeof status,"GPIO sync %s, %s, %u pins, %s, clock %s, RTT %lu us%s\r\n",
+      gpioSync.mode==SyncListen?"listen":gpioSync.mode==SyncControl?"control":"off",
+      s.applied||(s.acknowledged&&!s.result)?"linked":syncCarrier()?"waiting":"MQTT or NATS required",
+      gpioSync.count,result,s.clock?"estimated":"pending",(unsigned long)s.rtt,
+      gpioSync.restoreFailed?", restore failed":"");
+    if(output(p,status)&&syncCarrier())output(p,("Broker "+routeEndpoint(routeIndex)+"\r\n").c_str());
+    return;
+  }
+  if(!strcmp(action,"stop")&&!*gpioWord(args)){
+    uint8_t dummy=0;
+    if(gpioSync.session.stage==2)syncSend(SyncClose,&dummy,0);
+    syncDisarm();
+    gpioSync.detail="stopped";
+    output(p,"GPIO sync stopped.\r\n");return;
+  }
+  if(strcmp(action,"listen")&&strcmp(action,"control")){
+    output(p,"Use sync listen SRC:DST [SRC:DST ...], sync control ADDRESS [once], sync status, or sync stop. Use SRC>DST for a sampled digital level.\r\n");
+    return;
+  }
+  if(!gpioSupported||gpioSync.mode!=SyncOff){output(p,"GPIO unavailable or sync already active.\r\n");return;}
+  uint8_t key[busBytes]{};
+  unsigned count=0;
+  bool once=false;
+  const bool listen=!strcmp(action,"listen");
+  if(listen){
+    for(char *word=gpioWord(args);*word;word=gpioWord(args)){
+      char *separator=strpbrk(word,":>");
+      if(!separator||count==syncMaxPins){output(p,"Supply one to four SRC:DST or SRC>DST mappings.\r\n");return;}
+      const bool sample=*separator=='>';
+      *separator++=0;
+      const int pin=gpioNamedPin(separator);
+      if(!gpioText(word,syncNameSize,true)||pin<0||gpioReserved(pin)||gpioBusForPin(pin)>=0||
+         (sample&&!gpioModeAllowed(pin,PinOut))){
+        output(p,"Invalid mapping or destination pin unavailable.\r\n");return;
+      }
+      for(unsigned j=0;j<count;j++)if(gpioSync.map[j].pin==pin){output(p,"Destination pins must be distinct.\r\n");return;}
+      auto &map=gpioSync.map[count++];
+      map={};strcpy(map.source,word);map.pin=pin;map.sample=sample;map.before=pinSettings[pin];
+    }
+    if(!count){output(p,"Specify at least one source-to-destination mapping.\r\n");return;}
+    rng(nullptr,key,32);
+  }else{
+    const char *address=gpioWord(args),*option=gpioWord(args);
+    once=!strcmp(option,"once");
+    if((*option&&!once)||*gpioWord(args)||strlen(address)!=64||busDecode(address,key)!=32){
+      wipe(key,sizeof key);output(p,"Use sync control ADDRESS [once] with the listener's 64-digit sync address.\r\n");return;
+    }
+  }
+  uint8_t topicDigest[32];
+  const bool ok=hmac(key,32,syncPrologue,topicDigest);
+  const String topic=ok?"tty.sync.v1."+hex(topicDigest,32):String();
+  if(topic.length()!=76){
+    wipe(key,sizeof key);output(p,"Could not start GPIO sync.\r\n");return;
+  }
+  gpioSync.inputTopic=topic+(listen?".listen":".control");
+  gpioSync.outputTopic=topic+(listen?".control":".listen");
+  if(gpioSync.inputTopic.length()+gpioSync.outputTopic.length()!=167){
+    gpioSync.inputTopic="";gpioSync.outputTopic="";
+    wipe(key,sizeof key);output(p,"Could not allocate GPIO sync topics.\r\n");return;
+  }
+  memcpy(gpioSync.key,key,32);
+  wipe(key,sizeof key);
+  gpioSync.count=count;gpioSync.once=once;gpioSync.restoreFailed=false;gpioSync.detail=nullptr;
+  gpioSync.mode=listen?SyncListen:SyncControl;
+  gpioSync.session.next=millis();
+  syncSubscribeAt=millis();
+  if(listen){
+    String secret=hex(gpioSync.key,32);
+    if(output(p,"GPIO sync listening. Private sync address: ")&&output(p,secret.c_str()))output(p,"\r\n");
+    if(secret.length())wipe(secret.begin(),secret.length());
+  }else output(p,"GPIO sync controller armed. Use sync status to check the link.\r\n");
+}
+
+#if TTY_HAS_BLE
+enum BleOperation : uint8_t { BleScan, BleConnect, BleServices, BleRead, BleWrite, BleSubscribe, BlePair, BleDisconnect, BleStatus };
+static const char *const bleOperations[]={"scan","connect","services","read","write","subscribe","pair","disconnect","status"};
+struct BleJob {
+  char peer[33],service[37],characteristic[37];
+  uint8_t bytes[busBytes],value,length,op;
+};
+struct BleReply { char peer[33],text[960]; };
+struct BleNotice { uint16_t handle; uint8_t length; bool truncated; uint8_t data[busBytes]; };
+struct BleScanEntry { ble_addr_t address; int8_t rssi; char name[25]; };
+static BleScanEntry bleScanEntries[8]{};
+static unsigned bleScanCount;
+static QueueHandle_t bleJobs,bleReplies,bleNotices;
+static TaskHandle_t bleWorkerHandle;
+static BLEClient *bleClient;
+static bool bleBusy;
+static std::atomic<unsigned> bleDroppedNotices{};
+
+static int bleScanResult(struct ble_gap_event *event,void *task){
+  if(event->type==BLE_GAP_EVENT_DISC_COMPLETE){
+    xTaskNotifyGive((TaskHandle_t)task);
+  }else if(event->type==BLE_GAP_EVENT_DISC){
+    const auto &device=event->disc;
+    unsigned i=0;
+    while(i<bleScanCount&&memcmp(&bleScanEntries[i].address,&device.addr,sizeof device.addr))++i;
+    if(i>=sizeof bleScanEntries/sizeof *bleScanEntries)return 0;
+    if(i==bleScanCount){++bleScanCount;bleScanEntries[i]={};}
+    auto &entry=bleScanEntries[i];
+    entry.address=device.addr;entry.rssi=device.rssi;
+    ble_hs_adv_fields fields{};
+    if(!ble_hs_adv_parse_fields(&fields,device.data,device.length_data)&&fields.name){
+      const unsigned count=min(unsigned(fields.name_len),unsigned(sizeof entry.name-1));
+      for(unsigned j=0;j<count;j++){
+        const auto c=fields.name[j];entry.name[j]=c>=32&&c<=126?c:'?';
+      }
+      entry.name[count]=0;
+    }
+  }
+  return 0;
+}
+static void bleNotice(BLERemoteCharacteristic *characteristic,uint8_t *data,size_t n,bool){
+  BleNotice notice{};
+  notice.handle=characteristic->getHandle();
+  notice.length=min(n,sizeof notice.data);notice.truncated=n>sizeof notice.data;
+  if(notice.length)memcpy(notice.data,data,notice.length);
+  if(xQueueSend(bleNotices,&notice,0)!=pdPASS)++bleDroppedNotices;
+}
+static void bleAdd(BleReply &reply,const char *line){
+  const size_t used=strlen(reply.text);
+  strlcpy(reply.text+used,line,sizeof reply.text-used);
+}
+static bool bleUuid(const char *s){
+  const auto n=strlen(s);
+  if(n!=4&&n!=8&&n!=36)return false;
+  for(unsigned i=0;i<n;i++){
+    if(n==36&&(i==8||i==13||i==18||i==23)){
+      if(s[i]!='-')return false;
+    }else if(busNibble(s[i])<0)return false;
+  }
+  return true;
+}
+static const char *bleExecute(BleJob &job,BleReply &reply){
+  if(job.op==BleStatus)return bleClient&&bleClient->isConnected()?"BLE connected.":"BLE disconnected.";
+  if(!BLEDevice::getInitialized()){
+    if(job.op!=BleScan)return "Run ble scan first.";
+    if(ESP.getFreeHeap()<HEAP_RESERVE+24*1024)return "Insufficient heap to initialize Bluetooth.";
+    if(!BLEDevice::init("ESP-TTY"))return "BLE initialization failed.";
+  }
+  if(job.op==BleScan){
+    uint8_t own;
+    if(ble_hs_id_infer_auto(0,&own))return "No BLE scan address available.";
+    ble_gap_disc_params parameters{};
+    parameters.itvl=160;parameters.window=32;
+    parameters.filter_duplicates=1;
+    bleScanCount=0;
+    ulTaskNotifyTake(pdTRUE,0);
+    if(ble_gap_disc(own,1000*job.value,&parameters,bleScanResult,xTaskGetCurrentTaskHandle()))return "BLE scan could not start.";
+    if(!ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(1000*(job.value+2)))){
+      ble_gap_disc_cancel();
+      return "BLE scan timed out.";
+    }
+    for(unsigned i=0;i<bleScanCount;i++){
+      const auto &device=bleScanEntries[i];
+      const auto address=BLEAddress(device.address).toString();
+      char line[82];
+      snprintf(line,sizeof line,"%u %s %d dBm %s\r\n",i+1,address.c_str(),device.rssi,device.name);
+      bleAdd(reply,line);
+    }
+    return bleScanCount?nullptr:"No BLE advertisements received.";
+  }
+  if(job.op==BleConnect){
+    if(!job.value||job.value>bleScanCount)return "Device number is absent from the last scan.";
+    if(bleClient&&bleClient->getConnId()!=BLE_HS_CONN_HANDLE_NONE)return "Disconnect the current BLE device first.";
+    delete bleClient;
+    bleClient=BLEDevice::createClient();
+    const auto &device=bleScanEntries[job.value-1];
+    xQueueReset(bleNotices);bleDroppedNotices=0;
+    return bleClient&&bleClient->connect(BLEAddress(device.address),device.address.type,10000)?
+      "BLE connected.":"BLE connection failed.";
+  }
+  if(!bleClient||!bleClient->isConnected())return "Connect a BLE device first.";
+  if(job.op==BleDisconnect)return bleClient->disconnect()==0?"BLE disconnect requested.":"BLE disconnect failed.";
+  if(job.op==BlePair)return bleClient->secureConnection()?"BLE link encrypted.":"BLE pairing failed.";
+  if(job.op==BleServices&&!job.service[0]){
+    auto *services=bleClient->getServices();
+    if(!services||services->empty())return "No BLE services found.";
+    unsigned count=0;
+    for(const auto &entry:*services){
+      if(count++==12)return "More services available. Use their UUIDs to query characteristics.";
+      const auto uuid=entry.second->getUUID().toString();
+      bleAdd(reply,uuid.c_str());bleAdd(reply,"\r\n");
+    }
+    return nullptr;
+  }
+  auto *service=bleClient->getService(job.service);
+  if(!service)return "BLE service UUID not found.";
+  if(job.op==BleServices){
+    auto *characteristics=service->getCharacteristics();
+    if(!characteristics||characteristics->empty())return "No BLE characteristics found.";
+    unsigned count=0;
+    for(const auto &entry:*characteristics){
+      if(count++==12)return "More characteristics available.";
+      auto *c=entry.second;
+      const auto uuid=c->getUUID().toString();
+      char line[70];snprintf(line,sizeof line,"%s handle=%04x %s%s%s\r\n",uuid.c_str(),c->getHandle(),
+        c->canRead()?"read ":"",c->canWrite()||c->canWriteNoResponse()?"write ":"",
+        c->canNotify()||c->canIndicate()?"subscribe":"");
+      bleAdd(reply,line);
+    }
+    return nullptr;
+  }
+  auto *characteristic=service->getCharacteristic(job.characteristic);
+  if(!characteristic)return "BLE characteristic UUID not found.";
+  if(job.op==BleRead){
+    if(!characteristic->canRead())return "BLE characteristic does not support reads.";
+    const String value=characteristic->readValue();
+    if(!value.length())return "BLE read returned no bytes.";
+    const size_t len=min(size_t(value.length()),size_t(busBytes));
+    bleAdd(reply,hex((const uint8_t*)value.c_str(),len).c_str());
+    return value.length()>len?" [truncated]":"";
+  }
+  if(job.op==BleWrite){
+    const bool response=characteristic->canWrite();
+    if(!response&&!characteristic->canWriteNoResponse())return "BLE characteristic does not support writes.";
+    if(!response&&job.length+3>bleClient->getMTU())return "BLE write exceeds this connection's unacknowledged payload size.";
+    if(!characteristic->writeValue(job.bytes,job.length,response))return "BLE write failed.";
+    return response?"BLE write acknowledged.":"BLE write sent without peripheral acknowledgement.";
+  }
+  if(!characteristic->canNotify()&&!characteristic->canIndicate())return "BLE characteristic does not support subscriptions.";
+  return characteristic->subscribe(characteristic->canNotify(),bleNotice,true)?"BLE subscription active. Use ble poll.":"BLE subscription failed.";
+}
+static void bleWorker(void*){
+  BleJob job;
+  static BleReply reply;
+  for(;;)if(xQueueReceive(bleJobs,&job,portMAX_DELAY)==pdPASS){
+    reply={};
+    memcpy(reply.peer,job.peer,sizeof reply.peer);
+    if(const char *message=bleExecute(job,reply)){bleAdd(reply,message);bleAdd(reply,"\r\n");}
+    xQueueSend(bleReplies,&reply,portMAX_DELAY);
+  }
+}
+static void bleService(){
+  if(!bleReplies)return;
+  static BleReply reply;
+  if(xQueueReceive(bleReplies,&reply,0)!=pdPASS)return;
+  bleBusy=false;
+  for(auto *peer:peers)if(peer&&peer->stage==4&&!strcmp(peer->id,reply.peer)){
+    if(output(*peer,"\r\x1b[2K")&&output(*peer,reply.text))redraw(*peer);
+    break;
+  }
+}
+static void bleConsole(Peer &p,char *args){
+  const char *op=gpioWord(args);
+  if(!strcmp(op,"poll")&&!*gpioWord(args)){
+    BleNotice notice{};
+    if(!bleNotices||xQueueReceive(bleNotices,&notice,0)!=pdPASS){output(p,"No BLE notifications waiting.\r\n");return;}
+    char head[60];
+    snprintf(head,sizeof head,"BLE %04x, %u dropped: ",notice.handle,bleDroppedNotices.exchange(0));
+    output(p,(String(head)+hex(notice.data,notice.length)+(notice.truncated?" [truncated]":"")+"\r\n").c_str());
+    return;
+  }
+  BleJob job{};
+  while(job.op<sizeof bleOperations/sizeof *bleOperations&&strcmp(op,bleOperations[job.op]))++job.op;
+  if(job.op>=sizeof bleOperations/sizeof *bleOperations){
+    output(p,"Use ble scan [1-5 sec], connect SCAN_ID, services [UUID], read SERVICE CHAR, write SERVICE CHAR HEX, subscribe SERVICE CHAR, poll, pair, disconnect, or status.\r\n");
+    return;
+  }
+  bool valid=true;
+  if(job.op==BleScan||job.op==BleConnect){
+    const char *number=gpioWord(args);char *end;
+    unsigned long value=*number?strtoul(number,&end,10):0;
+    valid=*number?(!*end&&value>=1&&value<=(job.op==BleScan?5:8)):job.op==BleScan;
+    job.value=value?value:3;
+  }else if(job.op>=BleServices&&job.op<=BleSubscribe){
+    const char *service=gpioWord(args);
+    valid=bleUuid(service)||(job.op==BleServices&&!*service);
+    if(valid)strcpy(job.service,service);
+    if(job.op!=BleServices){
+      const char *characteristic=gpioWord(args);
+      valid=valid&&bleUuid(characteristic);
+      if(valid)strcpy(job.characteristic,characteristic);
+    }
+    if(job.op==BleWrite){
+      const unsigned len=busDecode(gpioWord(args),job.bytes);
+      valid=valid&&len>0&&len<=sizeof job.bytes;
+      job.length=len;
+    }
+  }
+  if(!valid||*gpioWord(args)){output(p,"Invalid BLE arguments. Type ble for usage.\r\n");return;}
+  if(bleBusy){output(p,"A BLE operation is still running.\r\n");return;}
+  if(!bleWorkerHandle){
+    if(!bleJobs)bleJobs=xQueueCreate(1,sizeof(BleJob));
+    if(!bleReplies)bleReplies=xQueueCreate(1,sizeof(BleReply));
+    if(!bleNotices)bleNotices=xQueueCreate(8,sizeof(BleNotice));
+    if(!bleJobs||!bleReplies||!bleNotices||
+       xTaskCreate(bleWorker,"tty-ble",6144,nullptr,1,&bleWorkerHandle)!=pdPASS){
+      output(p,"Could not allocate the BLE worker.\r\n");return;
+    }
+  }
+  memcpy(job.peer,p.id,sizeof job.peer);
+  bleBusy=xQueueSend(bleJobs,&job,0)==pdPASS;
+  output(p,bleBusy?"BLE operation queued.\r\n":"BLE queue unavailable.\r\n");
+}
+#endif
+
 static void gpioBusNumber(JsonDocument &req,const char *key,char *&args){
   const char *word=gpioWord(args);
   if(!*word)return;
@@ -3414,6 +4135,10 @@ static void submit(Peer &p){
     if(!output(p,
       "clear   /who   /history   /quit   Type any other text to chat.\r\n"
       "pinmap [--live]        Left/Right edits, Up/Down recalls\r\n"
+      "sync listen SRC:DST | control ADDRESS [once] | status | stop\r\n"
+#if TTY_HAS_BLE
+      "ble scan | connect | services | read | write | subscribe | poll | pair | disconnect | status\r\n"
+#endif
       "gpio list | watch [ms] | read PIN | reset\r\n"
       "gpio mode PIN off|in|pullup|pulldown|out|open-drain|analog|pwm [LEVEL]\r\n"
       "gpio osc PIN square|sine|triangle|saw HZ [LEVEL]\r\n"
@@ -3437,6 +4162,22 @@ static void submit(Peer &p){
     if(p.id[0])redraw(p);
     return;
   }
+  if(!strncmp(p.line,"sync",4)&&(p.line[4]==' '||!p.line[4])){
+    p.used=0;
+    syncConsole(p,p.line+4);
+    wipe(p.line,sizeof p.line);
+    wipe(p.draft,sizeof p.draft);
+    if(p.id[0])redraw(p);
+    return;
+  }
+#if TTY_HAS_BLE
+  if(!strncmp(p.line,"ble",3)&&(p.line[3]==' '||!p.line[3])){
+    p.used=0;
+    bleConsole(p,p.line+3);
+    if(p.id[0])redraw(p);
+    return;
+  }
+#endif
   if(!strncmp(p.line,"usb",3)&&(p.line[3]==' '||!p.line[3])){
     rememberCommand(p);p.used=0;peripheralTerminal(p,p.line+3);
     if(p.id[0])redraw(p);
@@ -3884,11 +4625,21 @@ static void mqttPacket(uint8_t type,const uint8_t *data,size_t n){
     brokerReady();return;
   }
   if(type==0xd0&&n==0){brokerPingPending=false;return;}
+  if(type==0x90&&brokerStage==3&&n==3&&syncPending&&
+     ((unsigned(data[0])<<8)|data[1])==syncPending){
+    syncPending=0;
+    syncSubscribeAt=millis();
+    if(data[2]!=0){syncTransportLost();syncSubscribeAt=millis()+syncTimeout;}
+    return;
+  }
   // QoS 0, non-retained live traffic only; never replay old handshake packets.
   if(type==0x30&&brokerStage==3&&n>=2){
     size_t t=(size_t(data[0])<<8)|data[1];const String topic=meshTopic+".in";
-    if(t!=topic.length()||n<2+t||memcmp(data+2,topic.c_str(),t))return;
-    brokerReceive(data+2+t,n-2-t);return;
+    if(n<2+t)return;
+    if(t==topic.length()&&!memcmp(data+2,topic.c_str(),t))brokerReceive(data+2+t,n-2-t);
+    else if(!syncPending&&t&&t==syncSubscription.length()&&!memcmp(data+2,syncSubscription.c_str(),t))
+      syncReceive(data+2+t,n-2-t);
+    return;
   }
 }
 static void brokerFeed(const uint8_t *data,size_t n){
@@ -3913,17 +4664,20 @@ static void brokerFeed(const uint8_t *data,size_t n){
       else if(!strcmp(line,"PONG")){if(brokerStage==2)brokerReady();brokerPingPending=false;}
       else if(!strncmp(line,"-ERR",4)){routeFailed=true;}
       else if(!strncmp(line,"MSG ",4)){
-        // Only our exact subscription is valid. Parse its length in place
-        // so the subject check doesn't depend on scanf's temporary string.
-        size_t topicLen=meshTopic.length();
-        const char *length=line+4+topicLen+6;
-        if(e<=4+topicLen+6||memcmp(line+4,meshTopic.c_str(),topicLen)||
-           memcmp(line+4+topicLen,".in 1 ",6)){routeFailed=true;return;}
+        const char *subject=line+4,*sid=strchr(subject,' ');
+        if(!sid||strlen(sid)<4||sid[2]!=' '||(sid[1]!='1'&&sid[1]!='2')){routeFailed=true;return;}
+        const size_t topicLen=sid-subject;
+        const char *length=sid+3;
         char *end;unsigned long size=strtoul(length,&end,10);
         if(end==length||*end||size>33+FRAME+16){routeFailed=true;return;}
         if(brokerUsed<consumed+size+2)return;
         if(brokerInput[consumed+size]!='\r'||brokerInput[consumed+size+1]!='\n'){routeFailed=true;return;}
-        brokerReceive(brokerInput+consumed,size);
+        if(sid[1]=='1'){
+          if(topicLen!=meshTopic.length()+3||memcmp(subject,meshTopic.c_str(),meshTopic.length())||
+             memcmp(subject+meshTopic.length(),".in",3)){routeFailed=true;return;}
+          brokerReceive(brokerInput+consumed,size);
+        }else if(topicLen==syncSubscription.length()&&!memcmp(subject,syncSubscription.c_str(),topicLen))
+          syncReceive(brokerInput+consumed,size);
         consumed+=size+2;
       }
     }
@@ -3935,6 +4689,7 @@ static void event(WStype_t t,uint8_t *data,size_t n){
   if(t==WStype_DISCONNECTED){
     if(relayReady||brokerStage)routeFailed=true;
     brokerStage=0;brokerUsed=0;relayUpgradeAt=0;relayReady=false;allowPeers=false;clearPeers();
+    syncTransportLost();
     // Current arduinoWebSockets exposes the HTTP status in the reason; older
     // releases may supply no reason. Never log arbitrary remote payloads.
     String reason; if(data && n && n<=96){for(size_t i=0;i<n;i++)reason+=(char)data[i];}
@@ -4112,7 +4867,7 @@ static void stopTunnel(){wipe(nostrSecret,32);if(tunnel){
 #if TTY_HTTP
 if(ROUTES[routeIndex].kind==HTTP_ROUTE)pollStop();else
 #endif
-ws.disconnect();tunnel=false;}routeFailed=false;routeRetry=false;brokerStage=0;brokerUsed=0;relayUpgradeAt=0;relayReady=false;allowPeers=false;clearPeers();}
+ws.disconnect();tunnel=false;}routeFailed=false;routeRetry=false;brokerStage=0;brokerUsed=0;relayUpgradeAt=0;relayReady=false;allowPeers=false;clearPeers();syncTransportLost();}
 static void stopNAT(){if(natOn){WiFi.AP.enableNAPT(false);natOn=false;} }
 static bool apDNS(IPAddress resolver){return WiFi.softAPConfig(apIP,apIP,apMask,IPAddress(0,0,0,0),resolver);}
 static void localOnly(){stopNAT();stopDNS();if(portal){if(!apDNS(apIP))localLog().println("Setup DHCP/DNS config failed.");startDNS();}}
@@ -5287,6 +6042,10 @@ void loop(){
     }
   }
   if(portal)http.handleClient();
+  syncService();
+#if TTY_HAS_BLE
+  bleService();
+#endif
   const uint32_t now=millis();
   for(auto *p:peers)if(p&&p->id[0]){
     if(now-p->last>(p->local?30000u:p->stage<4?90000u:180000u)){drop(*p);continue;}

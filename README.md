@@ -158,6 +158,9 @@ Connect in TTY with the node's existing relay key. Use `clear` to clear the term
 | `gpio profile boot NAME` | Apply this profile on future boots. Use `off` to disable auto-apply |
 | `gpio profile delete NAME` | Delete a saved profile |
 | `gpio reset` | Close the GPIO buses, release the live pins, and clear their labels while keeping saved profiles |
+| `sync listen SRC:DST [SRC:DST ...]` | Arm the current board to receive from a controller and display its private sync address |
+| `sync control ADDRESS [once]` | Send the mapped pin states to the listener, continuously or as a one-time copy |
+| `sync status` / `sync stop` | Show link and clock status or stop syncing |
 
 The Arduino board selection determines the pin map. ESP-TTY displays it alongside the detected chip model. XIAO ESP32-C3, C6, and S3 show the physical header with USB at the top. ESP32, ESP32-C3, C6, S2, and S3 Dev Module targets show a logical map of chip GPIO numbers because header layouts vary. Use a board pad name or a chip GPIO number from the map. ADC1-capable pins support raw 12-bit readings. USB, flash, RF, boot, and other board-reserved signals stay under board control. These are 3.3 V pins. [XIAO ESP32-C6 pinout](https://wiki.seeedstudio.com/xiao_esp32c6_getting_started/) · [ESP32 GPIO capabilities](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/peripherals/gpio.html)
 
@@ -168,6 +171,22 @@ Square waves use the LEDC clock and fractional divider. The maximum at a given d
 `gpio osc D1 sine 1250.125 200` sets a shaped PWM envelope with peak level 200. Sine, triangle, and saw use the fastest eight-bit carrier and adapt from 256 down to four samples per cycle as the requested frequency rises. Their limit is the lower of the carrier rate and the CPU-scaled timer update estimate, divided by four. At 160 MHz the C6's nominal limit is 3,333.333 Hz. Wi-Fi and flash operations can delay software updates. Use a low-pass filter to recover the envelope. Concurrent PWM outputs depend on the chip's channels and timers. [ESP Timer timing limits](https://docs.espressif.com/projects/esp-idf/en/latest/esp32c6/api-reference/system/esp_timer.html)
 
 The watch view updates when readings or pin configuration change. Use another terminal or MCP client to make changes while the watch is open. Profiles persist in NVS, with four slots per node. Save explicitly to persist an edit. The default boot leaves GPIOs released.
+
+### GPIO sync between boards
+
+On the receiving ESP, run `sync listen LED:LED` to allow its `LED` pad to follow the controller's `LED` pad. On the sending ESP, run `gpio osc LED square 1 128` and then `sync control ADDRESS`, using the private sync address printed by the receiver. Both boards must be online on the same MQTT or NATS broker. `sync status` shows the broker, link status, and the listener's clock estimate and round-trip time.
+
+Use one to four explicit mappings, with the source pad first. `D1:D4` copies the source mode and configured output. `D1>D4` samples a digital pin on the controller and drives that level on the listener. For example, the controller can set `gpio mode D1 pullup` for a button. Analog inputs can copy their mode through a `:` mapping. The receiver validates its own pin capabilities and rejects reserved and bus-owned pins. On boards with different wiring, match the electrical polarity of the source and destination loads.
+
+In continuous mode the boards keep the pairing in RAM after TTY closes. A valid update refreshes the receiver's timeout. The receiver restores its prior mapped pin settings after 4.5 seconds without a valid update or on carrier loss, then waits for reconnection. `sync stop` ends the link. Rebooting clears the pairing. `sync control ADDRESS once` applies the configuration and ends the link with the copied GPIO settings active.
+
+Continuous square waves up to 100 Hz use a shared phase estimate and locally scheduled edges when both pulse widths fit the software timer's resolution. Use the 1 Hz LED example for a visual check, then disconnect both TTY sessions and watch several cycles. Broker delay asymmetry and board timer jitter bound how closely the edges can align. Use a logic analyzer to measure the skew if timing matters. Faster PWM, very narrow pulses, and shaped waveforms copy their configuration with independent phase.
+
+### Bluetooth LE
+
+The TTY terminal can operate a nearby BLE device through the ESP's NimBLE radio. Start with `ble scan`, then `ble connect SCAN_ID`. Run `ble services` to list service UUIDs and `ble services UUID` to list their characteristics. Use `ble read SERVICE CHAR`, `ble write SERVICE CHAR HEX`, or `ble subscribe SERVICE CHAR` followed by `ble poll` to read queued notifications. `ble pair` requests link security when the device requires it. `ble status` and `ble disconnect` report or end the connection.
+
+BLE commands run on a worker task so the TTY loop can continue. The firmware uses one BLE connection and an eight-notification queue. The BLE-enabled XIAO ESP32-C6 build requires a larger app partition such as **No OTA**. Compile with `TTY_BLE=0` to omit BLE on flash-constrained deployments.
 
 On the captive portal, open the pin drawer to see live readings and a trace beside each value. Each reading adds one horizontal pixel. Tap a pin to edit its label, mode, output level, or oscillator and see its recent history. The **Buses** and **Profiles** controls open the same I²C, SPI, UART, USB CDC and saved-profile operations available from the terminal. The XIAO ESP32-C6 delivered about 11 samples per second over its setup hotspot in both Chromium and iPhone-emulated WebKit.
 
@@ -268,7 +287,7 @@ Use TTY's local stdio MCP server for direct structured access from an agent. It 
 | WiFi, AsyncUDP, Preferences, LittleFS, mbedTLS, ESP-IDF APIs | Bundled with the ESP32 core; do not install desktop equivalents |
 
 1. Put the sketch in a directory with the same basename as its `.ino` file.
-2. For `node.ino`, select **XIAO_ESP32C6** (or the matching board) and its serial port. For the XIAO ESP32-C6 default partition table, use the [filesystem-backed build](#filesystem-backed-build). The standalone sketch needs a larger app partition, such as **No OTA**, which changes the flash layout. For `peripheral.ino`, use the [ESP32-S3 USB settings](#esp32-s3-usb-peripheral-profiles) above.
+2. For `node.ino`, select **XIAO_ESP32C6** (or the matching board) and its serial port. The standalone BLE-enabled sketch fits **No OTA**, which changes the flash layout. To use the XIAO ESP32-C6 default partition table, generate the [filesystem-backed build](#filesystem-backed-build) and add `-DTTY_BLE=0` to a `build_opt.h` file in the generated firmware sketch folder. For `peripheral.ino`, use the [ESP32-S3 USB settings](#esp32-s3-usb-peripheral-profiles) above.
 3. Compile and upload. Check the reported app size when adding optional transport families. If a custom build needs a larger app partition, back up NVS and LittleFS before changing the layout. Some Arduino partition tables label the filesystem partition `spiffs` even when used with LittleFS.
 4. Open the serial monitor at **115200 baud** for diagnostics.
 5. Open the TTY frontend configured for a provider the node uses after the node is registered.
