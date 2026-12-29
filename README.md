@@ -377,7 +377,7 @@ v14 keeps up to **eight** Wi-Fi profiles in nonvolatile memory. Each profile con
 3. For an existing SSID, **Use saved Wi-Fi password** reuses the credential without exposing it to the browser. Uncheck to change it.
 4. **Connect** tests the configuration and saves it only after relay registration succeeds. A matching SSID is updated, not duplicated; a new SSID is appended without discarding others.
 5. **Save Wi-Fi for later** stores credentials immediately without testing the network, including networks not currently in range. It is available after the initial setup when no Wi-Fi connection or scan is in progress; it does not change room access.
-6. To remove a profile, select it and use the trash button. Forget is available while idle in setup; at least one saved profile must remain. The list is capped at eight profiles.
+6. In **Wi-Fi setup**, select an entry under **Saved networks** and choose **Forget**. The list stays visible while connected. Forgetting the active network disconnects it and leaves setup available. You can remove the last saved network and keep your existing chat access settings. The list is capped at eight profiles.
 7. Select **Use saved networks**, or disconnect the setup Wi-Fi during the boot window, to start automatic selection.
 
 ### Automatic network selection and failover
@@ -670,7 +670,7 @@ All setup endpoints belong to the local setup AP; they are not part of the publi
 | POST | `/tty` | Attach a local terminal, exchange terminal records, or read the pin drawer |
 | POST | `/save` | Stage a new/updated profile and global room access; commit after relay ready |
 | POST | `/remember` | Save a Wi-Fi profile for later without network verification (idle setup only) |
-| POST | `/forget` | Remove a saved SSID; idle setup only, retain at least one |
+| POST | `/forget` | Remove a saved SSID. Disconnect if that SSID is active or being joined |
 | POST | `/resume` | End setup and begin automatic selection from saved profiles |
 | POST | `/scan` | Request Wi-Fi scan when not joining/online |
 | POST | `/nat` | Request temporary phone routing |
@@ -678,7 +678,7 @@ All setup endpoints belong to the local setup AP; they are not part of the publi
 | POST | `/verify` | Recheck Internet/relay connectivity |
 | POST | `/finish` | Close setup AP after successful registration and configuration save |
 
-Mutating endpoints accept URL-encoded form data with the current `csrf` token. For `/save`, fields are `ssid`, `wifi`, `mode` (open, locked or keep), `room` (the new room password when locked), and optional `reuse=1` (reuse the saved credential for that exact SSID). `/remember` accepts `ssid`, `wifi` and optional `reuse=1`; `/forget` accepts `ssid`. All require the current CSRF token. The `/info` response includes `profiles` (array of SSID strings only), `maxProfiles`, `activeSSID`, `canManage`, and `bootSetup`. No stored Wi-Fi password is returned. SSID is 1–32 bytes; Wi-Fi password is empty for an open upstream network, 8–63 bytes for a normal passphrase or 64 hexadecimal characters. A successful POST typically returns HTTP 202 because work runs asynchronously in the main loop. Validation and state errors use 400, 403 or 409; an internal password-derivation failure returns 500.
+Mutating endpoints accept URL-encoded form data with the current `csrf` token. For `/save`, fields are `ssid`, `wifi`, `mode` (open, locked or keep), `room` (the new room password when locked), and optional `reuse=1` (reuse the saved credential for that exact SSID). `/remember` accepts `ssid`, `wifi` and optional `reuse=1`; `/forget` accepts `ssid`. All require the current CSRF token. The `/info` response includes `profiles` (array of SSID strings only), `maxProfiles`, `activeSSID`, `canManage`, `canKeepAccess`, and `bootSetup`. No stored Wi-Fi password is returned. SSID is 1–32 bytes; Wi-Fi password is empty for an open upstream network, 8–63 bytes for a normal passphrase or 64 hexadecimal characters. A successful POST typically returns HTTP 202 because work runs asynchronously in the main loop. Validation and state errors use 400, 403 or 409; an internal password-derivation failure returns 500.
 
 The status endpoint exposes separate Wi-Fi association, IP, Internet probe, time synchronization, relay state/detail and configuration state. The node uses an AP-bound wildcard DNS responder for captive discovery (IPv4 address answers, no recursive DNS) and redirects unrecognized local HTTP requests back to the portal while phone routing is off. The setup API checks the local AP interface and host, and requires a random 128-bit CSRF token for POST requests. An HTTP 204 probe response is only a reachability hint; a registration acknowledgment is the authoritative success condition.
 
