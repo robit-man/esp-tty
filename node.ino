@@ -33,6 +33,7 @@
 #define TTY_HAS_BLE 1
 #include <BLEDevice.h>
 #include <host/ble_hs.h>
+#include <host/ble_att.h>
 #endif
 #if TTY_HTTP
 #include <WiFiClientSecure.h>
@@ -97,6 +98,8 @@ struct Oscillator;
 struct PinStore;
 struct BoardMapCell;
 struct SyncSignalSample;
+struct MeshPacket;
+struct MeshPeer;
 #if TTY_HAS_BLE
 struct BleJob;
 struct BleReply;
@@ -2844,7 +2847,7 @@ static struct {
   uint8_t dacAddress;
   char password[65];
   SyncMode mode;
-  bool once,restoreFailed,passwordSet;
+  bool once,restoreFailed,passwordSet,meshOnly;
   const char *detail;
   String inputTopic,outputTopic;
 } gpioSync;
@@ -2854,6 +2857,7 @@ struct SyncPacket {
   uint32_t lanAddress;
   uint64_t arrival;
   uint8_t route;
+  bool mesh;
 };
 struct SyncBrokerSlot {
   QueueHandle_t outgoing;
@@ -2960,6 +2964,352 @@ static uint64_t syncU64(const uint8_t *in){
   for(unsigned i=0;i<8;i++)value=(value<<8)|in[i];
   return value;
 }
+// An enrolled node relays opaque GPIO sessions even when it has no local mapping.
+// Only the Arduino loop changes membership or forwards frames. Radio callbacks
+// hand complete packets to a bounded queue and never run protocol or GPIO code.
+enum MeshLink : uint8_t { MeshSta=1, MeshAp=2, MeshBleCentral=4, MeshBlePeripheral=8 };
+enum MeshKind : uint8_t { MeshHello=1, MeshSync, MeshData, MeshReceipt };
+static constexpr uint8_t meshLanLinks=MeshSta|MeshAp, meshBleLinks=MeshBleCentral|MeshBlePeripheral;
+static constexpr unsigned meshHeader=30, meshTagSize=16, meshFrameMax=meshHeader+syncFrameSize+meshTagSize;
+static constexpr unsigned meshDataMax=busBytes, meshHopLimit=4, meshPeerLimit=16;
+static constexpr uint16_t meshPort=21566;
+static constexpr uint32_t meshPeerLifetime=11000;
+struct MeshPacket {
+  uint64_t arrival;
+  uint32_t generation;
+  uint8_t link,length,bytes[meshFrameMax];
+};
+struct MeshPeer {
+  uint64_t id,epoch,seen;
+  uint32_t serial,last,pathAt[4];
+  uint8_t paths;
+};
+struct MeshDataRecord {
+  uint64_t sender;
+  uint32_t message;
+  uint8_t length, bytes[meshDataMax];
+};
+struct MeshPending {
+  uint64_t destination;
+  uint32_t message, due;
+  uint8_t attempts,length,bytes[meshDataMax];
+};
+static struct {
+  uint8_t key[32],authKey[32],dataKey[32];
+  uint64_t id,epoch,room;
+  uint32_t sequence,lastHello,dataSerial;
+  MeshPeer peers[meshPeerLimit];
+  MeshPending outgoing[4];
+  struct { uint64_t epoch; uint32_t message; } delivered[16];
+  unsigned deliveredNext;
+  uint32_t tx[4],rx[4],forwarded,duplicates,rejected,confirmed,failed,dataRead;
+  bool striped;
+} mesh;
+static AsyncUDP meshUdp;
+static bool meshUdpOpen;
+static QueueHandle_t meshIncoming,meshDataInbox;
+static std::atomic<uint32_t> meshActive{};
+static uint32_t meshGeneration;
+static uint8_t meshPolicy=meshLanLinks|meshBleLinks;
+#if TTY_HAS_BLE
+static QueueHandle_t meshBleOutgoing;
+static std::atomic<uint8_t> meshBlePaths{};
+static portMUX_TYPE meshBleConfigLock=portMUX_INITIALIZER_UNLOCKED;
+static struct { uint64_t room,id; } meshBleConfig;
+static bool bleStartWorker();
+#endif
+
+static void meshPut32(uint8_t *out,uint32_t n){
+  for(int i=3;i>=0;--i){out[i]=uint8_t(n);n>>=8;}
+}
+static uint32_t meshGet32(const uint8_t *in){
+  return (uint32_t(in[0])<<24)|(uint32_t(in[1])<<16)|(uint32_t(in[2])<<8)|in[3];
+}
+static unsigned meshLinkIndex(uint8_t link){
+  return link==MeshSta?0:link==MeshAp?1:link==MeshBleCentral?2:3;
+}
+static bool meshMac(const uint8_t *key,const uint8_t *data,size_t size,uint8_t out[32]){
+  return mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),key,32,data,size,out)==0;
+}
+static bool meshOriginKey(uint64_t epoch,uint8_t out[32]){
+  uint8_t context[16]={'m','e','s','h','-','d','t',1};
+  syncU64(context+8,epoch);
+  return meshMac(mesh.key,context,sizeof context,out);
+}
+static uint8_t meshLocalLinks(){
+  if(!meshActive.load())return 0;
+  uint8_t paths=meshUdpOpen?((hasIP()?MeshSta:0)|(portal?MeshAp:0)):0;
+#if TTY_HAS_BLE
+  paths|=meshBlePaths.load();
+#endif
+  return paths&meshPolicy;
+}
+static bool meshEnqueue(const uint8_t *data,size_t n,uint8_t link,uint32_t generation){
+  if(!generation||!meshIncoming||n<meshHeader+meshTagSize||n>meshFrameMax)return false;
+  MeshPacket packet{uint64_t(esp_timer_get_time()),generation,link,uint8_t(n),{}};
+  memcpy(packet.bytes,data,n);
+  return xQueueSend(meshIncoming,&packet,0)==pdPASS;
+}
+static uint8_t meshEmit(MeshPacket &packet,uint8_t paths){
+  uint8_t sent=0;
+  for(const auto link:{MeshSta,MeshAp})if(paths&link){
+    const auto ip=link==MeshSta?WiFi.broadcastIP():WiFi.softAPBroadcastIP();
+    const auto iface=link==MeshSta?TCPIP_ADAPTER_IF_STA:TCPIP_ADAPTER_IF_AP;
+    if(meshUdp.writeTo(packet.bytes,packet.length,ip,meshPort,iface)==packet.length){
+      sent|=link;
+      ++mesh.tx[meshLinkIndex(link)];
+    }
+  }
+#if TTY_HAS_BLE
+  if((paths&meshBleLinks)&&meshBleOutgoing){
+    packet.link=paths&meshBleLinks;
+    if(xQueueSend(meshBleOutgoing,&packet,0)==pdPASS){
+      sent|=packet.link;
+      if(packet.link&MeshBleCentral)++mesh.tx[2];
+      if(packet.link&MeshBlePeripheral)++mesh.tx[3];
+    }
+  }
+#endif
+  return sent;
+}
+static bool meshSeal(MeshPacket &packet){
+  uint8_t mac[32];
+  const unsigned signedSize=packet.length-meshTagSize;
+  if(!meshMac(mesh.authKey,packet.bytes,signedSize,mac))return false;
+  memcpy(packet.bytes+signedSize,mac,meshTagSize);
+  return true;
+}
+static bool meshPublish(uint8_t kind,uint64_t destination,const uint8_t *body,size_t size,uint8_t paths){
+  const uint32_t generation=meshActive.load();
+  paths&=meshLocalLinks();
+  if(!generation||!paths||size>syncFrameSize||mesh.sequence==UINT32_MAX)return false;
+  MeshPacket packet{0,generation,0,uint8_t(meshHeader+size+meshTagSize),{}};
+  auto *frame=packet.bytes;
+  frame[0]=0x10|kind;frame[1]=meshHopLimit;
+  syncU64(frame+2,mesh.epoch);
+  syncU64(frame+10,mesh.id);
+  const uint32_t serial=++mesh.sequence;
+  meshPut32(frame+18,serial);
+  syncU64(frame+22,destination);
+  if(kind==MeshData){
+    if(size<syncTagSize||!gcm(true,mesh.dataKey,serial,frame+2,meshHeader-2,
+        body,size-syncTagSize,frame+meshHeader,frame+meshHeader+size-syncTagSize))return false;
+  }else if(size)memcpy(frame+meshHeader,body,size);
+  return meshSeal(packet)&&meshEmit(packet,paths);
+}
+static bool meshPublishSync(uint32_t tag,const uint8_t *frame,size_t size){
+  if(!tag||!meshActive.load()||size>syncFrameSize)return false;
+  // The destination field carries the existing sync rendezvous tag. End-to-end
+  // Noise frames stay opaque throughout the mesh and on the original brokers.
+  return meshPublish(MeshSync,tag,frame,size,meshLocalLinks());
+}
+static uint8_t meshFreshPaths(const MeshPeer &peer,uint32_t now){
+  uint8_t paths=0;
+  for(unsigned i=0;i<4;i++)
+    if((peer.paths&(1u<<i))&&now-peer.pathAt[i]<meshPeerLifetime)paths|=1u<<i;
+  return paths;
+}
+static MeshPeer *meshFindPeer(uint64_t id){
+  MeshPeer *newest=nullptr;
+  for(auto &peer:mesh.peers)
+    if(peer.id==id&&(!newest||(int32_t)(peer.last-newest->last)>0))newest=&peer;
+  return newest;
+}
+static MeshPeer &meshObserve(uint64_t id,uint64_t epoch,uint32_t now){
+  MeshPeer *peer=nullptr;
+  for(auto &candidate:mesh.peers)
+    if(candidate.id==id&&candidate.epoch==epoch){peer=&candidate;break;}
+  if(!peer){
+    peer=mesh.peers;
+    for(auto &candidate:mesh.peers){
+      if(!candidate.id){peer=&candidate;break;}
+      if(now-candidate.last>now-peer->last)peer=&candidate;
+    }
+  }
+  if(peer->id!=id||peer->epoch!=epoch){
+    *peer={};
+    peer->id=id;peer->epoch=epoch;
+  }
+  peer->last=now;
+  return *peer;
+}
+static bool meshMarkSeen(MeshPeer &peer,uint32_t serial){
+  if(serial>peer.serial){
+    const auto advance=serial-peer.serial;
+    peer.seen=advance<64?peer.seen<<advance:0;
+    peer.serial=serial;
+  }
+  const unsigned distance=peer.serial-serial;
+  if(distance>=64)return false;
+  const uint64_t bit=1ULL<<distance;
+  if(peer.seen&bit)return false;
+  peer.seen|=bit;
+  return true;
+}
+static void meshReceiveData(const uint8_t *frame,unsigned size,uint64_t origin,uint64_t epoch,uint32_t serial){
+  if(size<4+syncTagSize||size>4+meshDataMax+syncTagSize)return;
+  uint8_t key[32],plain[4+meshDataMax],tag[syncTagSize];
+  memcpy(tag,frame+meshHeader+size-syncTagSize,sizeof tag);
+  const bool decoded=meshOriginKey(epoch,key)&&gcm(false,key,serial,frame+2,meshHeader-2,
+    frame+meshHeader,size-syncTagSize,plain,tag);
+  wipe(key,sizeof key);
+  if(!decoded)return;
+  const uint32_t message=meshGet32(plain);
+  if(!message)return;
+  bool known=false;
+  for(const auto &entry:mesh.delivered)
+    if(entry.epoch==epoch&&entry.message==message){known=true;break;}
+  if(!known){
+    MeshDataRecord record{origin,message,uint8_t(size-4-syncTagSize),{}};
+    memcpy(record.bytes,plain+4,record.length);
+    if(xQueueSend(meshDataInbox,&record,0)!=pdPASS)return;
+    auto &seen=mesh.delivered[mesh.deliveredNext++%(sizeof mesh.delivered/sizeof *mesh.delivered)];
+    seen.epoch=epoch;seen.message=message;
+  }
+  uint8_t receipt[12];
+  syncU64(receipt,epoch);
+  meshPut32(receipt+8,message);
+  meshPublish(MeshReceipt,origin,receipt,sizeof receipt,meshLocalLinks());
+}
+static void meshReceive(MeshPacket &packet,uint32_t now){
+  auto *frame=packet.bytes;
+  uint8_t mac[32];
+  if((frame[0]>>4)!=1||!frame[1]||frame[1]>meshHopLimit||
+      !meshMac(mesh.authKey,frame,packet.length-meshTagSize,mac)||
+      !equal(mac,frame+packet.length-meshTagSize,meshTagSize)){
+    ++mesh.rejected;return;
+  }
+  const uint64_t epoch=syncU64(frame+2),origin=syncU64(frame+10),destination=syncU64(frame+22);
+  const uint32_t serial=meshGet32(frame+18);
+  const unsigned kind=frame[0]&15,size=packet.length-meshHeader-meshTagSize;
+  if(!epoch||!origin||origin==mesh.id||!serial||kind<MeshHello||kind>MeshReceipt)return;
+  auto &peer=meshObserve(origin,epoch,now);
+  const auto index=meshLinkIndex(packet.link);
+  if(frame[1]==meshHopLimit){
+    peer.paths|=packet.link;
+    peer.pathAt[index]=now;
+  }
+  if(!meshMarkSeen(peer,serial)){++mesh.duplicates;return;}
+  ++mesh.rx[index];
+  const auto *body=frame+meshHeader;
+  if(kind==MeshHello)return;
+  if(kind==MeshSync&&destination==syncLanTag.load()&&gpioSync.mode&&syncIncoming&&size){
+    SyncPacket message{0,uint8_t(size),{},0,packet.arrival,0,true};
+    memcpy(message.bytes,body,size);
+    xQueueSend(syncIncoming,&message,0);
+  }else if(kind==MeshData&&destination==mesh.id){
+    meshReceiveData(frame,size,origin,epoch,serial);
+    return;
+  }else if(kind==MeshReceipt&&destination==mesh.id){
+    if(size==12&&syncU64(body)==mesh.epoch){
+      const auto message=meshGet32(body+8);
+      for(auto &pending:mesh.outgoing)if(pending.destination==origin&&pending.message==message){
+        wipe(&pending,sizeof pending);++mesh.confirmed;break;
+      }
+    }
+    return;
+  }
+  if(frame[1]>1){
+    const uint8_t paths=meshLocalLinks()&~(packet.link==MeshBlePeripheral?0:packet.link);
+    if(paths){
+      // Server notifications can reach the ingress peripheral again. The
+      // origin/epoch/sequence window discards that copy before any forwarding.
+      --frame[1];
+      if(meshSeal(packet)&&meshEmit(packet,paths))++mesh.forwarded;
+    }
+  }
+}
+static bool meshConfigure(const uint8_t key[32]){
+  if(!meshIncoming)meshIncoming=xQueueCreate(14,sizeof(MeshPacket));
+  if(!meshDataInbox)meshDataInbox=xQueueCreate(4,sizeof(MeshDataRecord));
+  if(!meshIncoming||!meshDataInbox)return false;
+  uint8_t identity[32],room[32],auth[32];
+  const String identityInput="esp-tty-mesh-node-v1:"+address;
+  if(address.length()!=64||!hmac(key,32,identityInput.c_str(),identity)||!hmac(key,32,"esp-tty-mesh-discover-v1",room)||
+      !hmac(key,32,"esp-tty-mesh-hop-v1",auth))return false;
+  uint64_t epoch=0;
+  if(rng(nullptr,(uint8_t*)&epoch,sizeof epoch)||!epoch)return false;
+  meshActive=0;
+  meshPolicy=meshLanLinks|meshBleLinks;
+  xQueueReset(meshIncoming);xQueueReset(meshDataInbox);
+  wipe(&mesh,sizeof mesh);
+  mesh.id=syncU64(identity);mesh.room=syncU64(room);mesh.epoch=epoch;
+  memcpy(mesh.key,key,sizeof mesh.key);
+  memcpy(mesh.authKey,auth,sizeof mesh.authKey);wipe(auth,sizeof auth);
+  if(!mesh.id||!mesh.room||!meshOriginKey(epoch,mesh.dataKey)){wipe(&mesh,sizeof mesh);return false;}
+#if TTY_HAS_BLE
+  if(!meshBleOutgoing)meshBleOutgoing=xQueueCreate(8,sizeof(MeshPacket));
+  if(meshBleOutgoing)xQueueReset(meshBleOutgoing);
+  portENTER_CRITICAL(&meshBleConfigLock);
+  meshBleConfig={mesh.room,mesh.id};
+  portEXIT_CRITICAL(&meshBleConfigLock);
+#endif
+  if(!++meshGeneration)++meshGeneration;
+  meshActive=meshGeneration;
+  return true;
+}
+static void meshLeave(){
+  meshActive=0;
+  if(meshUdpOpen){meshUdp.close();meshUdpOpen=false;}
+  if(meshIncoming)xQueueReset(meshIncoming);
+  if(meshDataInbox)xQueueReset(meshDataInbox);
+  wipe(&mesh,sizeof mesh);
+}
+static void meshLoad(){
+  uint8_t key[32]{};
+  if(prefs.getBytesLength("mesh-v1")==sizeof key&&prefs.getBytes("mesh-v1",key,sizeof key)==sizeof key)
+    meshConfigure(key);
+  wipe(key,sizeof key);
+}
+static void meshService(){
+  const auto generation=meshActive.load();
+  if(!generation)return;
+  const bool online=hasIP()||portal;
+  if(meshUdpOpen&&!online){meshUdp.close();meshUdpOpen=false;}
+  if(!meshUdpOpen&&online){
+    meshUdp.onPacket([](AsyncUDPPacket &packet){
+      const auto ip=packet.remoteIP();
+      if(ip==WiFi.localIP()||ip==WiFi.softAPIP())return;
+      const bool ap=portal&&sameSubnet(ip,WiFi.softAPIP(),IPAddress(255,255,255,0));
+      meshEnqueue(packet.data(),packet.length(),ap?MeshAp:MeshSta,meshActive.load());
+    });
+    meshUdpOpen=meshUdp.listen(meshPort);
+  }
+#if TTY_HAS_BLE
+  if(meshBleOutgoing)bleStartWorker();
+#endif
+  const uint32_t now=millis();
+  MeshPacket packet;
+  for(unsigned i=0;i<10&&xQueueReceive(meshIncoming,&packet,0)==pdPASS;i++)
+    if(packet.generation==generation&&(packet.link&meshPolicy))meshReceive(packet,now);
+  const auto paths=meshLocalLinks();
+  if(!mesh.lastHello||now-mesh.lastHello>=1800){
+    mesh.lastHello=now|1u;
+    meshPublish(MeshHello,0,nullptr,0,paths);
+  }
+  for(auto &pending:mesh.outgoing){
+    if(!pending.message||(int32_t)(now-pending.due)<0)continue;
+    if(pending.attempts==4){
+      wipe(&pending,sizeof pending);++mesh.failed;continue;
+    }
+    pending.due=now+800;
+    uint8_t selected=paths;
+    auto *peer=meshFindPeer(pending.destination);
+    if(!pending.attempts&&peer){
+      const auto direct=meshFreshPaths(*peer,now)&paths;
+      if((direct&meshLanLinks)&&(direct&meshBleLinks)){
+        mesh.striped=!mesh.striped;
+        selected=direct&(mesh.striped?meshLanLinks:meshBleLinks);
+      }else if(direct)selected=direct;
+    }
+    uint8_t body[4+meshDataMax];
+    meshPut32(body,pending.message);
+    memcpy(body+4,pending.bytes,pending.length);
+    meshPublish(MeshData,pending.destination,body,4+pending.length+syncTagSize,selected);
+    ++pending.attempts;
+  }
+}
+
 static unsigned syncReadyBrokers(){
   const auto generation=syncBrokerGeneration.load();
   unsigned count=generation&&syncPrimaryReady&&syncPrimaryGeneration==generation;
@@ -2969,7 +3319,8 @@ static unsigned syncReadyBrokers(){
 static bool syncPublish(const uint8_t *frame,size_t n,uint32_t replyAddress=0){
   const auto generation=syncBrokerGeneration.load();
   if(n>syncFrameSize)return false;
-  bool sent=false;
+  bool sent=meshPublishSync(syncLanTag.load(),frame,n);
+  if(gpioSync.meshOnly)return sent;
   if(syncLanOpen){
     const bool known=uint32_t(syncLanPeer)&&millis()-syncLanLast<syncTimeout;
     uint8_t datagram[sizeof(uint32_t)+syncFrameSize];
@@ -2979,11 +3330,11 @@ static bool syncPublish(const uint8_t *frame,size_t n,uint32_t replyAddress=0){
     const size_t length=n+sizeof tag;
     if(replyAddress||known){
       const auto target=replyAddress?IPAddress(replyAddress):syncLanPeer;
-      sent=syncLan.writeTo(datagram,length,target,syncLanPort)==length;
+      if(syncLan.writeTo(datagram,length,target,syncLanPort)==length)sent=true;
     }else{
       if(hasIP()){
         const IPAddress lan=WiFi.broadcastIP();
-        sent=syncLan.writeTo(datagram,length,lan,syncLanPort,TCPIP_ADAPTER_IF_STA)==length;
+        if(syncLan.writeTo(datagram,length,lan,syncLanPort,TCPIP_ADAPTER_IF_STA)==length)sent=true;
       }
       if(portal){
         const IPAddress lan=WiFi.softAPBroadcastIP();
@@ -3927,7 +4278,7 @@ static void syncSignalStatus(String &report){
   }
 }
 
-static void syncReceive(const uint8_t *frame,size_t n,uint64_t arrived=0,uint32_t lanAddress=0,uint8_t route=0){
+static void syncReceive(const uint8_t *frame,size_t n,uint64_t arrived=0,uint32_t lanAddress=0,uint8_t route=0,bool meshPath=false){
   if(!gpioSync.mode||!n)return;
   auto &s=gpioSync.session;
   const uint8_t kind=frame[0];
@@ -4029,7 +4380,7 @@ static void syncReceive(const uint8_t *frame,size_t n,uint64_t arrived=0,uint32_
       syncResetSession();
     }
   }else if(kind==SyncSignal&&s.authorized&&len>=signalHeader+signalRecord){
-    syncReceiveSignal(body,len,arrived,lanAddress!=0);
+    syncReceiveSignal(body,len,arrived,lanAddress!=0||meshPath);
   }
   wipe(body,sizeof body);
 }
@@ -4292,8 +4643,8 @@ static void syncService(){
   auto &s=gpioSync.session;
   if(!syncIncoming)syncIncoming=xQueueCreate(5*ROUTE_COUNT+8,sizeof(SyncPacket));
   if(!syncIncoming)return;
-  syncPollLan();
-  if(!hasIP()){
+  if(!gpioSync.meshOnly)syncPollLan();
+  if(gpioSync.meshOnly||!hasIP()){
     syncBrokerGeneration=0;
     syncPrimaryLost();
   }else if(time(nullptr)>=1700000000&&!syncBrokerGeneration.load()){
@@ -4331,13 +4682,14 @@ static void syncService(){
   syncPrimaryPoll(syncBrokerGeneration.load());
   SyncPacket incoming;
   for(unsigned i=0;i<5*ROUTE_COUNT+8&&xQueueReceive(syncIncoming,&incoming,0)==pdPASS;i++){
-    if(incoming.lanAddress||(incoming.generation&&incoming.generation==syncBrokerGeneration.load()))
-      syncReceive(incoming.bytes,incoming.length,incoming.arrival,incoming.lanAddress,incoming.route);
+    if(incoming.mesh||(!gpioSync.meshOnly&&(incoming.lanAddress||
+        (incoming.generation&&incoming.generation==syncBrokerGeneration.load()))))
+      syncReceive(incoming.bytes,incoming.length,incoming.arrival,incoming.lanAddress,incoming.route,incoming.mesh);
     if(!gpioSync.mode)return;
   }
   const uint32_t timeout=s.applied||s.acknowledged?syncTimeout:syncHandshakeTimeout;
   if(s.stage&&millis()-s.last>=timeout)syncResetSession();
-  if(!syncLanOpen&&!syncReadyBrokers())return;
+  if(!meshLocalLinks()&&(gpioSync.meshOnly||(!syncLanOpen&&!syncReadyBrokers())))return;
   if(gpioSync.mode!=SyncControl){
     if(s.applied&&syncSignal.playing)syncProbeClock(esp_timer_get_time());
     return;
@@ -4379,12 +4731,13 @@ static void syncConsole(Peer &p,char *args){
     const auto ready=syncReadyBrokers();
     snprintf(status,sizeof status,"GPIO sync %s, %s, %u pins, %s, %u relay paths, LAN %s%s\r\n",
       gpioSync.mode==SyncListen?"listen":gpioSync.mode==SyncControl?"control":"off",
-      s.applied||(s.acknowledged&&!s.result)?"linked":!gpioSync.mode?"idle":(ready||syncLanOpen)?"waiting for peer":"waiting for paths",
+      s.applied||(s.acknowledged&&!s.result)?"linked":!gpioSync.mode?"idle":(ready||syncLanOpen||meshLocalLinks())?"waiting for peer":"waiting for paths",
       gpioSync.count,result,ready,uint32_t(syncLanPeer)?"linked":syncLanOpen?"discovering":"off",
       gpioSync.restoreFailed?", restore failed":"");
     String report=status;
     if(gpioSync.mode){
       syncSignalStatus(report);
+      if(meshActive.load())report+=gpioSync.meshOnly?"  Mesh-only transport\r\n":"  Mesh transport enabled\r\n";
       const auto generation=syncBrokerGeneration.load();
       for(unsigned i=0;i<ROUTE_COUNT;i++)if(syncSupported(ROUTES[i].kind)){
         const bool primary=relayReady&&i==routeIndex&&syncPrimaryReady&&syncPrimaryGeneration==generation;
@@ -4410,7 +4763,7 @@ static void syncConsole(Peer &p,char *args){
   if(!gpioSupported||gpioSync.mode!=SyncOff){output(p,"GPIO unavailable or sync already active.\r\n");return;}
   uint8_t key[busBytes]{};
   unsigned count=0;
-  bool once=false, privateAddress=false;
+  bool once=false, privateAddress=false, meshOnly=false;
   unsigned delayMs=0,dacAddress=0,dacMv=3300,dacBefore=0;
   const char *password=nullptr;
   const bool listen=!strcmp(action,"listen");
@@ -4419,6 +4772,10 @@ static void syncConsole(Peer &p,char *args){
     wipe(key,sizeof key);output(p,"Supply the listener's 64-digit TTY or private sync address.\r\n");return;
   }
   for(char *word=gpioWord(args);*word;word=gpioWord(args)){
+    if(!strcmp(word,"--mesh")&&!meshOnly){
+      if(!meshActive.load()){wipe(key,sizeof key);output(p,"Join a mesh before using --mesh.\r\n");return;}
+      meshOnly=true;continue;
+    }
     if(!strcmp(word,"--password")&&!password){
       password=syncPasswordArg(args);
       if(!password||!gpioText(password,65,false)||strlen(password)<8){
@@ -4504,7 +4861,7 @@ static void syncConsole(Peer &p,char *args){
   }else if(password)strcpy(gpioSync.password,password);
   memcpy(gpioSync.key,key,32);
   wipe(key,sizeof key);
-  gpioSync.count=count;gpioSync.delayMs=delayMs;gpioSync.once=once;
+  gpioSync.count=count;gpioSync.delayMs=delayMs;gpioSync.once=once;gpioSync.meshOnly=meshOnly;
   gpioSync.dacAddress=dacAddress;gpioSync.dacMv=dacMv;gpioSync.dacBefore=dacBefore;
   syncLanTag=syncU32(topicDigest)|1u;gpioSync.restoreFailed=false;gpioSync.detail=nullptr;
   gpioSync.mode=listen?SyncListen:SyncControl;
@@ -4669,15 +5026,258 @@ static const char *bleExecute(BleJob &job,BleReply &reply){
   if(!characteristic->canNotify()&&!characteristic->canIndicate())return "BLE characteristic does not support subscriptions.";
   return characteristic->subscribe(characteristic->canNotify(),bleNotice,true)?"BLE subscription active. Use ble poll.":"BLE subscription failed.";
 }
+static constexpr char meshBleServiceId[]="09600599-a729-4f40-bb40-c350f0c2e8ce";
+static constexpr char meshBleRxId[]="09600599-a729-4f40-bb40-c350f0c2e8cf";
+static constexpr char meshBleTxId[]="09600599-a729-4f40-bb40-c350f0c2e8d0";
+static BLEServer *meshBleServer;
+static BLEAdvertising *meshBleAdvertiser;
+static BLECharacteristic *meshBleTx;
+static BLEClient *meshBleClient;
+static BLERemoteCharacteristic *meshBleRemote;
+static std::atomic<uint16_t> meshBleSubscribers[2]{
+  BLE_HS_CONN_HANDLE_NONE,BLE_HS_CONN_HANDLE_NONE
+};
+static std::atomic<uint16_t> meshBleIncoming[2]{
+  BLE_HS_CONN_HANDLE_NONE,BLE_HS_CONN_HANDLE_NONE
+};
+static std::atomic<uint32_t> meshBleGeneration{};
+static std::atomic<uint16_t> meshBleRxConnection{BLE_HS_CONN_HANDLE_NONE},meshBleRxHandle{};
+static struct ble_gap_event_listener meshBleListener;
+static bool meshBleListening;
+static uint32_t meshBleNextScan,meshBleNextAdvertise;
+static uint64_t meshBleRoom,meshBleId,meshBleSkipped;
+static uint32_t meshBleSkipUntil;
+static std::atomic<uint32_t> meshBleSent{},meshBleLost{};
+static struct {
+  ble_addr_t address;
+  uint64_t id;
+  int8_t rssi;
+} meshBleCandidate;
+
+static void meshBleTrack(std::atomic<uint16_t> (&slots)[2],uint16_t handle,bool add){
+  for(auto &slot:slots){
+    if(slot.load()==handle){
+      if(!add)slot=BLE_HS_CONN_HANDLE_NONE;
+      return;
+    }
+  }
+  if(add)for(auto &slot:slots){
+    uint16_t empty=BLE_HS_CONN_HANDLE_NONE;
+    if(slot.compare_exchange_strong(empty,handle))return;
+  }
+}
+class MeshBleServerEvents : public BLEServerCallbacks {
+  void onConnect(BLEServer *server,ble_gap_conn_desc *desc) override{
+    for(auto &slot:meshBleIncoming)if(slot.load()==BLE_HS_CONN_HANDLE_NONE){
+      meshBleTrack(meshBleIncoming,desc->conn_handle,true);
+      return;
+    }
+    server->disconnect(desc->conn_handle);
+  }
+  void onDisconnect(BLEServer *,ble_gap_conn_desc *desc) override{
+    meshBleTrack(meshBleSubscribers,desc->conn_handle,false);
+    meshBleTrack(meshBleIncoming,desc->conn_handle,false);
+  }
+};
+class MeshBleReceive : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *characteristic,ble_gap_conn_desc *) override{
+    meshEnqueue(characteristic->getData(),characteristic->getLength(),
+      MeshBlePeripheral,meshBleGeneration.load());
+  }
+};
+class MeshBleSubscribe : public BLECharacteristicCallbacks {
+  void onSubscribe(BLECharacteristic *,ble_gap_conn_desc *desc,uint16_t value) override{
+    meshBleTrack(meshBleSubscribers,desc->conn_handle,value!=0);
+  }
+};
+static MeshBleServerEvents meshBleServerEvents;
+static MeshBleReceive meshBleReceive;
+static MeshBleSubscribe meshBleSubscribe;
+static int meshBleGattEvent(ble_gap_event *event,void*){
+  if(event->type!=BLE_GAP_EVENT_NOTIFY_RX||event->notify_rx.conn_handle!=meshBleRxConnection.load()||
+      event->notify_rx.attr_handle!=meshBleRxHandle.load())return 0;
+  // A notification can span several mbufs. Read the whole GATT payload before
+  // authenticating it or forwarding it through another radio.
+  uint8_t bytes[meshFrameMax];
+  uint16_t length=0;
+  if(ble_hs_mbuf_to_flat(event->notify_rx.om,bytes,sizeof bytes,&length)==0)
+    meshEnqueue(bytes,length,MeshBleCentral,meshBleGeneration.load());
+  return 0;
+}
+static int meshBleDiscover(ble_gap_event *event,void *task){
+  if(event->type==BLE_GAP_EVENT_DISC_COMPLETE){
+    xTaskNotifyGive((TaskHandle_t)task);
+  }else if(event->type==BLE_GAP_EVENT_DISC){
+    const auto &adv=event->disc;
+    ble_hs_adv_fields fields{};
+    if(ble_hs_adv_parse_fields(&fields,adv.data,adv.length_data)||fields.mfg_data_len!=20)return 0;
+    const auto *data=fields.mfg_data;
+    if(data[0]!=255||data[1]!=255||data[2]!='T'||data[3]!='M'||syncU64(data+4)!=meshBleRoom)return 0;
+    const auto id=syncU64(data+12);
+    if(id<=meshBleId||adv.rssi<-88||(id==meshBleSkipped&&(int32_t)(millis()-meshBleSkipUntil)<0))return 0;
+    if(!meshBleCandidate.id||id<meshBleCandidate.id||
+        (id==meshBleCandidate.id&&adv.rssi>meshBleCandidate.rssi)){
+      meshBleCandidate={adv.addr,id,adv.rssi};
+    }
+  }
+  return 0;
+}
+static bool meshBleStart(){
+  if(!BLEDevice::getInitialized()){
+    if(ESP.getFreeHeap()<HEAP_RESERVE+24*1024||!BLEDevice::init("ESP-TTY"))return false;
+  }
+  if(meshBleAdvertiser)return true;
+  if(!meshBleListening){
+    if(ble_gap_event_listener_register(&meshBleListener,meshBleGattEvent,nullptr))return false;
+    meshBleListening=true;
+  }
+  BLEDevice::setMTU(247);
+  meshBleServer=BLEDevice::createServer();
+  if(!meshBleServer)return false;
+  meshBleServer->setCallbacks(&meshBleServerEvents);
+  meshBleServer->advertiseOnDisconnect(false);
+  auto *service=meshBleServer->createService(meshBleServiceId);
+  if(!service)return false;
+  auto *input=service->createCharacteristic(meshBleRxId,BLECharacteristic::PROPERTY_WRITE_NR);
+  meshBleTx=service->createCharacteristic(meshBleTxId,BLECharacteristic::PROPERTY_NOTIFY);
+  if(!input||!meshBleTx)return false;
+  input->setCallbacks(&meshBleReceive);
+  meshBleTx->setCallbacks(&meshBleSubscribe);
+  if(!service->start())return false;
+  meshBleServer->start();
+  meshBleAdvertiser=BLEDevice::getAdvertising();
+  return meshBleAdvertiser;
+}
+static void meshBleReset(uint32_t generation){
+  meshBlePaths=0;
+  if(meshBleAdvertiser)meshBleAdvertiser->stop();
+  meshBleRemote=nullptr;
+  meshBleRxConnection=BLE_HS_CONN_HANDLE_NONE;
+  meshBleRxHandle=0;
+  if(meshBleClient&&meshBleClient->isConnected())meshBleClient->disconnect();
+  if(meshBleServer)for(auto &slot:meshBleIncoming){
+    const auto handle=slot.load();
+    if(handle!=BLE_HS_CONN_HANDLE_NONE)meshBleServer->disconnect(handle);
+  }
+  if(generation){
+    portENTER_CRITICAL(&meshBleConfigLock);
+    meshBleRoom=meshBleConfig.room;meshBleId=meshBleConfig.id;
+    portEXIT_CRITICAL(&meshBleConfigLock);
+    meshBleNextScan=millis()+450+(esp_random()%900);
+    meshBleNextAdvertise=millis();
+    meshBleSkipped=0;
+  }
+  meshBleGeneration=generation;
+}
+static void meshBleConnect(){
+  uint8_t own;
+  if(ble_hs_id_infer_auto(0,&own))return;
+  ble_gap_disc_params parameters{};
+  parameters.passive=1;parameters.itvl=128;parameters.window=32;parameters.filter_duplicates=1;
+  meshBleCandidate={};
+  ulTaskNotifyTake(pdTRUE,0);
+  if(ble_gap_disc(own,480,&parameters,meshBleDiscover,xTaskGetCurrentTaskHandle()))return;
+  if(!ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(780))){
+    ble_gap_disc_cancel();
+    return;
+  }
+  if(!meshBleCandidate.id||meshActive.load()!=meshBleGeneration.load())return;
+  if(!meshBleClient)meshBleClient=BLEDevice::createClient();
+  if(meshBleClient&&meshBleClient->getConnId()==BLE_HS_CONN_HANDLE_NONE&&
+      meshBleClient->connect(BLEAddress(meshBleCandidate.address),meshBleCandidate.address.type,2500)){
+    auto *service=meshBleClient->getService(meshBleServiceId);
+    auto *notify=service?service->getCharacteristic(meshBleTxId):nullptr;
+    auto *write=service?service->getCharacteristic(meshBleRxId):nullptr;
+    if(write&&write->canWriteNoResponse()&&notify&&notify->canNotify()&&
+        ble_att_mtu(meshBleClient->getConnId())>=meshFrameMax+3){
+      meshBleRxHandle=notify->getHandle();
+      meshBleRxConnection=meshBleClient->getConnId();
+      if(notify->subscribe(true,nullptr,true)){meshBleRemote=write;return;}
+      meshBleRxConnection=BLE_HS_CONN_HANDLE_NONE;
+      meshBleRxHandle=0;
+    }
+    meshBleClient->disconnect();
+  }
+  meshBleSkipped=meshBleCandidate.id;
+  meshBleSkipUntil=millis()+9500;
+}
+static void meshBleTick(){
+  const auto generation=meshActive.load();
+  if(generation!=meshBleGeneration.load())meshBleReset(generation);
+  if(!generation||!meshBleOutgoing)return;
+  const uint32_t now=millis();
+  if(!meshBleAdvertiser){
+    if((int32_t)(now-meshBleNextAdvertise)<0)return;
+    meshBleNextAdvertise=now+3000;
+    if(!meshBleStart())return;
+    meshBleNextAdvertise=now;
+  }
+  unsigned incoming=0;
+  for(auto &slot:meshBleIncoming)incoming+=slot.load()!=BLE_HS_CONN_HANDLE_NONE;
+  // Connecting stops legacy advertising. Re-advertise while an inbound slot
+  // is available so a node can relay between two otherwise separated neighbors.
+  if(incoming<2&&(int32_t)(now-meshBleNextAdvertise)>=0&&!ble_gap_adv_active()){
+    uint8_t data[20]={255,255,'T','M'};
+    syncU64(data+4,meshBleRoom);syncU64(data+12,meshBleId);
+    BLEAdvertisementData advertising;
+    advertising.setFlags(0x06);
+    advertising.setManufacturerData(String((const char*)data,sizeof data));
+    meshBleAdvertiser->setScanResponse(false);
+    meshBleAdvertiser->setMinInterval(160);
+    meshBleAdvertiser->setMaxInterval(240);
+    meshBleAdvertiser->setAdvertisementData(advertising);
+    meshBleAdvertiser->start();
+    meshBleNextAdvertise=now+800;
+  }
+  if(!meshBleClient||!meshBleClient->isConnected()){
+    meshBleRemote=nullptr;
+    meshBleRxConnection=BLE_HS_CONN_HANDLE_NONE;
+    meshBleRxHandle=0;
+  }
+  uint8_t paths=meshBleRemote?MeshBleCentral:0;
+  for(auto &slot:meshBleSubscribers)if(slot.load()!=BLE_HS_CONN_HANDLE_NONE)paths|=MeshBlePeripheral;
+  meshBlePaths=paths;
+  MeshPacket packet;
+  for(unsigned i=0;i<5&&xQueueReceive(meshBleOutgoing,&packet,0)==pdPASS;i++){
+    if(packet.generation!=generation)continue;
+    if((packet.link&MeshBleCentral)&&meshBleRemote){
+      if(meshBleRemote->writeValue(packet.bytes,packet.length,false))++meshBleSent;
+      else ++meshBleLost;
+    }
+    if(packet.link&MeshBlePeripheral)for(auto &slot:meshBleSubscribers){
+      const auto handle=slot.load();
+      if(handle==BLE_HS_CONN_HANDLE_NONE||ble_att_mtu(handle)<packet.length+3)continue;
+      auto *message=ble_hs_mbuf_from_flat(packet.bytes,packet.length);
+      if(message&&ble_gatts_notify_custom(handle,meshBleTx->getHandle(),message)==0)++meshBleSent;
+      else ++meshBleLost;
+    }
+  }
+  if(!meshBleRemote&&(int32_t)(now-meshBleNextScan)>=0&&incoming<2){
+    meshBleNextScan=now+2200+(esp_random()%1100);
+    meshBleConnect();
+  }
+}
+
 static void bleWorker(void*){
   BleJob job;
   static BleReply reply;
-  for(;;)if(xQueueReceive(bleJobs,&job,portMAX_DELAY)==pdPASS){
-    reply={};
-    memcpy(reply.peer,job.peer,sizeof reply.peer);
-    if(const char *message=bleExecute(job,reply)){bleAdd(reply,message);bleAdd(reply,"\r\n");}
-    xQueueSend(bleReplies,&reply,portMAX_DELAY);
+  for(;;){
+    if(xQueueReceive(bleJobs,&job,pdMS_TO_TICKS(15))==pdPASS){
+      reply={};
+      memcpy(reply.peer,job.peer,sizeof reply.peer);
+      if(const char *message=bleExecute(job,reply)){bleAdd(reply,message);bleAdd(reply,"\r\n");}
+      xQueueSend(bleReplies,&reply,portMAX_DELAY);
+    }
+    meshBleTick();
   }
+}
+static bool bleStartWorker(){
+  if(bleWorkerHandle)return true;
+  if(!bleJobs)bleJobs=xQueueCreate(1,sizeof(BleJob));
+  if(!bleReplies)bleReplies=xQueueCreate(1,sizeof(BleReply));
+  if(!bleNotices)bleNotices=xQueueCreate(8,sizeof(BleNotice));
+  return bleJobs&&bleReplies&&bleNotices&&
+    xTaskCreate(bleWorker,"tty-ble",6144,nullptr,1,&bleWorkerHandle)==pdPASS;
 }
 static void bleService(){
   if(!bleReplies)return;
@@ -4728,20 +5328,188 @@ static void bleConsole(Peer &p,char *args){
   }
   if(!valid||*gpioWord(args)){output(p,"Invalid BLE arguments. Type ble for usage.\r\n");return;}
   if(bleBusy){output(p,"A BLE operation is still running.\r\n");return;}
-  if(!bleWorkerHandle){
-    if(!bleJobs)bleJobs=xQueueCreate(1,sizeof(BleJob));
-    if(!bleReplies)bleReplies=xQueueCreate(1,sizeof(BleReply));
-    if(!bleNotices)bleNotices=xQueueCreate(8,sizeof(BleNotice));
-    if(!bleJobs||!bleReplies||!bleNotices||
-       xTaskCreate(bleWorker,"tty-ble",6144,nullptr,1,&bleWorkerHandle)!=pdPASS){
-      output(p,"Could not allocate the BLE worker.\r\n");return;
-    }
+  if(!bleStartWorker()){
+    output(p,"Could not allocate the BLE worker.\r\n");return;
   }
   memcpy(job.peer,p.id,sizeof job.peer);
   bleBusy=xQueueSend(bleJobs,&job,0)==pdPASS;
   output(p,bleBusy?"BLE operation queued.\r\n":"BLE queue unavailable.\r\n");
 }
 #endif
+
+static String meshId(uint64_t id){
+  uint8_t bytes[8];
+  syncU64(bytes,id);
+  return hex(bytes,sizeof bytes);
+}
+static const char *meshPathName(unsigned i){
+  static const char *const names[]={"LAN","AP","BLE-client","BLE-server"};
+  return names[i];
+}
+static void meshConsole(Peer &p,char *args){
+  const char *operation=gpioWord(args);
+  if(!strcmp(operation,"status")&&!*gpioWord(args)){
+    if(!meshActive.load()){output(p,"Mesh off. Use mesh create or mesh join.\r\n");return;}
+    char line[152];
+    String report="Mesh "+meshId(mesh.id)+(meshPolicy==meshLanLinks?" LAN only":meshPolicy==meshBleLinks?" BLE only":" automatic")+"\r\n";
+    const auto local=meshLocalLinks();
+    for(unsigned i=0;i<4;i++){
+      snprintf(line,sizeof line,"  %s %s, %lu tx, %lu rx\r\n",meshPathName(i),
+        local&(1u<<i)?"ready":"idle",(unsigned long)mesh.tx[i],(unsigned long)mesh.rx[i]);
+      report+=line;
+    }
+    snprintf(line,sizeof line,"  %lu forwarded, %lu duplicates, %lu rejected, %lu delivered, %lu send failures\r\n",
+      (unsigned long)mesh.forwarded,(unsigned long)mesh.duplicates,(unsigned long)mesh.rejected,
+      (unsigned long)mesh.confirmed,(unsigned long)mesh.failed);
+    report+=line;
+#if TTY_HAS_BLE
+    snprintf(line,sizeof line,"  Bluetooth %lu writes sent, %lu write failures\r\n",
+      (unsigned long)meshBleSent.load(),(unsigned long)meshBleLost.load());
+    report+=line;
+#endif
+    const auto now=millis();
+    for(const auto &peer:mesh.peers)if(peer.id&&now-peer.last<meshPeerLifetime){
+      report+="  "+meshId(peer.id);
+      const auto paths=meshFreshPaths(peer,now);
+      if(!paths)report+=" routed";
+      for(unsigned i=0;i<4;i++)if(paths&(1u<<i)){report+=" ";report+=meshPathName(i);}
+      report+="\r\n";
+    }
+    output(p,report.c_str());return;
+  }
+  if(!strcmp(operation,"create")||!strcmp(operation,"join")){
+    const bool create=!strcmp(operation,"create");
+    const char *invite=gpioWord(args);
+    uint8_t key[32]{};
+    const bool valid=!*gpioWord(args)&&(create?!*invite&&rng(nullptr,key,sizeof key)==0:
+      strlen(invite)==64&&busDecode(invite,key)==sizeof key);
+    if(!valid)output(p,"Use mesh create or mesh join with a 64-digit invitation.\r\n");
+    else if(meshActive.load()&&equal(key,mesh.key,sizeof key))output(p,"Already joined this mesh.\r\n");
+    else if(!meshConfigure(key))output(p,"Could not initialize the mesh.\r\n");
+    else{
+      const bool stored=prefs.putBytes("mesh-v1",key,sizeof key)==sizeof key;
+      String report="Mesh joined as "+meshId(mesh.id)+(stored?". Membership saved.\r\n":". Membership is active in RAM. Save failed.\r\n");
+      if(create){
+        String secret=hex(key,sizeof key);
+        report+="Mesh invitation "+secret+"\r\n";
+        wipe(secret.begin(),secret.length());
+      }
+      output(p,report.c_str());
+      wipe(report.begin(),report.length());
+    }
+    wipe(key,sizeof key);
+    return;
+  }
+  if(!strcmp(operation,"leave")&&!*gpioWord(args)){
+    if(prefs.isKey("mesh-v1")&&!prefs.remove("mesh-v1")){output(p,"Could not remove saved mesh membership.\r\n");return;}
+    meshLeave();output(p,"Mesh left.\r\n");return;
+  }
+  if(!strcmp(operation,"paths")){
+    const char *value=gpioWord(args);
+    const uint8_t policy=!strcmp(value,"auto")?meshLanLinks|meshBleLinks:!strcmp(value,"lan")?meshLanLinks:
+      !strcmp(value,"ble")?meshBleLinks:0;
+    if(!meshActive.load()||!policy||*gpioWord(args)){output(p,"Join a mesh and use mesh paths auto, lan, or ble.\r\n");return;}
+    meshPolicy=policy;
+    output(p,"Mesh path policy updated.\r\n");return;
+  }
+  if(!strcmp(operation,"invite")&&!*gpioWord(args)&&meshActive.load()){
+    String secret=hex(mesh.key,sizeof mesh.key);
+    output(p,"Mesh invitation ");output(p,secret.c_str());output(p,"\r\n");
+    wipe(secret.begin(),secret.length());return;
+  }
+  if(!strcmp(operation,"send")&&meshActive.load()){
+    const char *destination=gpioWord(args),*encoded=gpioWord(args);
+    uint8_t id[8]{},bytes[busBytes]{};
+    const size_t size=strlen(encoded),length=size<=meshDataMax*2?busDecode(encoded,bytes):0;
+    if(strlen(destination)!=16||busDecode(destination,id)!=sizeof id||!syncU64(id)||
+        syncU64(id)==mesh.id||!length||length>meshDataMax||*gpioWord(args)){
+      output(p,"Use mesh send PEER HEX with 1 to 64 bytes for another node.\r\n");return;
+    }
+    for(auto &pending:mesh.outgoing)if(!pending.message){
+      if(!++mesh.dataSerial)++mesh.dataSerial;
+      pending.destination=syncU64(id);pending.message=mesh.dataSerial;
+      pending.due=millis();pending.length=length;
+      memcpy(pending.bytes,bytes,length);
+      char line[56];snprintf(line,sizeof line,"Mesh data %lu queued.\r\n",(unsigned long)pending.message);
+      output(p,line);return;
+    }
+    output(p,"Mesh send queue full.\r\n");return;
+  }
+  if(!strcmp(operation,"receive")&&!*gpioWord(args)&&meshActive.load()){
+    MeshDataRecord record{};
+    if(xQueueReceive(meshDataInbox,&record,0)==pdPASS){
+      output(p,("Mesh data "+meshId(record.sender)+" "+String((unsigned long)record.message)+" "+
+        hex(record.bytes,record.length)+"\r\n").c_str());
+    }else output(p,"No mesh data waiting.\r\n");
+    return;
+  }
+  output(p,"Use mesh create, join KEY, status, paths auto|lan|ble, send PEER HEX, receive, invite, or leave.\r\n");
+}
+
+static const char *rfWifiQuiet();
+static void rfConsole(Peer &p,char *args){
+  const char *radio=gpioWord(args);
+#if TTY_HAS_BLE
+  if(!strcmp(radio,"ble")){bleConsole(p,args);return;}
+#endif
+  if(strcmp(radio,"wifi")){
+    output(p,"Use rf wifi status, power DBM, ps off|min|max, bandwidth 20|40, protocol b|bg|bgn|bgnax, channel N, or rf ble COMMAND.\r\n");
+    return;
+  }
+  const char *action=gpioWord(args);
+  const char *value=gpioWord(args);
+  const auto mode=WiFi.getMode();
+  const auto iface=mode==WIFI_MODE_AP?WIFI_IF_AP:WIFI_IF_STA;
+  if(*gpioWord(args)){output(p,"Invalid RF arguments.\r\n");return;}
+  if((!*action||!strcmp(action,"status"))&&!*value){
+    uint8_t primary=0,protocol=0;
+    wifi_second_chan_t secondary=WIFI_SECOND_CHAN_NONE;
+    wifi_bandwidth_t width=WIFI_BW_HT20;
+    wifi_ps_type_t powerSave=WIFI_PS_NONE;
+    wifi_country_t country{};
+    int8_t txPower=0;
+    esp_wifi_get_channel(&primary,&secondary);
+    esp_wifi_get_protocol(iface,&protocol);
+    esp_wifi_get_bandwidth(iface,&width);
+    esp_wifi_get_ps(&powerSave);
+    esp_wifi_get_country(&country);
+    esp_wifi_get_max_tx_power(&txPower);
+    char text[220];
+    snprintf(text,sizeof text,"Wi-Fi mode %u, channel %u, %u MHz, protocol mask 0x%02x, TX limit %.2f dBm, power save %s, country %.2s\r\n",
+      (unsigned)mode,primary,width==WIFI_BW_HT40?40:20,protocol,txPower/4.0,
+      powerSave==WIFI_PS_MIN_MODEM?"min":powerSave==WIFI_PS_MAX_MODEM?"max":"off",country.cc);
+    output(p,text);return;
+  }
+  esp_err_t result=ESP_ERR_INVALID_ARG;
+  if(!strcmp(action,"power")){
+    char *end;
+    const double power=strtod(value,&end);
+    if(*value&&!*end&&power>=2&&power<=20)result=esp_wifi_set_max_tx_power(int8_t(power*4+0.5));
+  }else if(!strcmp(action,"ps")){
+    if(!strcmp(value,"off"))result=esp_wifi_set_ps(WIFI_PS_NONE);
+    else if(!strcmp(value,"min"))result=esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    else if(!strcmp(value,"max"))result=esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
+  }else if(!strcmp(action,"bandwidth")){
+    if(!strcmp(value,"20"))result=esp_wifi_set_bandwidth(iface,WIFI_BW_HT20);
+    else if(!strcmp(value,"40"))result=esp_wifi_set_bandwidth(iface,WIFI_BW_HT40);
+  }else if(!strcmp(action,"protocol")){
+    uint8_t types=0;
+    if(!strcmp(value,"b"))types=WIFI_PROTOCOL_11B;
+    else if(!strcmp(value,"bg"))types=WIFI_PROTOCOL_11B|WIFI_PROTOCOL_11G;
+    else if(!strcmp(value,"bgn")||!strcmp(value,"bgnax")){
+      types=WIFI_PROTOCOL_11B|WIFI_PROTOCOL_11G|WIFI_PROTOCOL_11N;
+      if(!strcmp(value,"bgnax"))types|=WIFI_PROTOCOL_11AX;
+    }
+    if(types)result=esp_wifi_set_protocol(iface,types);
+  }else if(!strcmp(action,"channel")){
+    if(const auto *reason=rfWifiQuiet()){output(p,reason);return;}
+    char *end;
+    const auto channel=strtol(value,&end,10);
+    if(*value&&!*end&&channel>=1&&channel<=14)result=esp_wifi_set_channel(channel,WIFI_SECOND_CHAN_NONE);
+  }
+  if(result==ESP_OK)output(p,"RF setting applied. Use rf wifi status to read it back.\r\n");
+  else output(p,(String("RF setting rejected by Wi-Fi driver ")+esp_err_to_name(result)+"\r\n").c_str());
+}
 
 static void gpioBusNumber(JsonDocument &req,const char *key,char *&args){
   const char *word=gpioWord(args);
@@ -4960,6 +5728,8 @@ static void submit(Peer &p){
     rememberCommand(p);p.used=0;
     if(!output(p,
       "clear   /who   /history   /quit   Type any other text to chat.\r\n"
+      "mesh create | join | status | send | receive | leave\r\n"
+      "rf wifi status | rf ble COMMAND\r\n"
       "pinmap [--live]        Left/Right edits, Up/Down recalls\r\n"
       "sync listen SRC>DST [--delay MS] [--private] [--password PASS]\r\n"
       "sync control ADDRESS [once] [--password PASS] | status | stop\r\n"
@@ -4985,6 +5755,17 @@ static void submit(Peer &p){
     if(!*option)gpioRender(p,false,true);
     else if(!strcmp(option,"--live")&&!*gpioWord(args)&&(gpioSupported||boardMap)){gpioWatch(p,750,true);return;}
     else output(p,"Use pinmap or pinmap --live on a supported board.\r\n");
+    if(p.id[0])redraw(p);
+    return;
+  }
+  if(!strncmp(p.line,"mesh",4)&&(p.line[4]==' '||!p.line[4])){
+    p.used=0;meshConsole(p,p.line+4);
+    wipe(p.line,sizeof p.line);wipe(p.draft,sizeof p.draft);
+    if(p.id[0])redraw(p);
+    return;
+  }
+  if(!strncmp(p.line,"rf",2)&&(p.line[2]==' '||!p.line[2])){
+    p.used=0;rfConsole(p,p.line+2);
     if(p.id[0])redraw(p);
     return;
   }
@@ -5656,6 +6437,12 @@ static bool candidateDeparted(){
   if(operatorHold()){candidateEmpty=false;return false;}
   if(!candidateEmpty){candidateEmpty=true;candidateEmptyAt=millis();}
   return (uint32_t)(millis()-candidateEmptyAt)>=BOOT_LEAVE_GRACE;
+}
+static const char *rfWifiQuiet(){
+  if(hasIP())return "The associated Wi-Fi access point controls the channel.\r\n";
+  if(joining||scanning||autoScanning||(portal&&WiFi.softAPgetStationNum()))
+    return "Channel changes require an idle Wi-Fi radio.\r\n";
+  return nullptr;
 }
 static bool canManageProfiles(){return cfg.magic==CFG_MAGIC&&!candidate&&!joining&&!hasIP()&&!scanning&&!autoScanning&&!wantJoin;}
 static String setupURL(){return "http://"+apIP.toString()+"/";}
@@ -6859,7 +7646,7 @@ void setup(){
   // A reboot invalidates all old transport sessions. Never reload crypto state.
   if(fsOK){LittleFS.remove("/peers.tmp");LittleFS.remove("/peers.json");File f=LittleFS.open("/peers.json","w");if(f){f.print("[]");f.close();}rosterDirty=true;}
 
-  gpioLoad();loadProfiles();setupHttp();
+  gpioLoad();loadProfiles();meshLoad();setupHttp();
   if(configured()){
     if(startPortal(false)){
       bootWindow=true;bootStarted=millis();
@@ -6906,6 +7693,7 @@ void loop(){
     }
   }
   if(portal)http.handleClient();
+  meshService();
   syncService();
 #if TTY_HAS_BLE
   bleService();

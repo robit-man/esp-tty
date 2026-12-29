@@ -203,7 +203,21 @@ Boards keep the live pairing in RAM after TTY closes. After 4.5 seconds without 
 
 The TTY terminal can operate a nearby BLE device through the ESP's NimBLE radio. Start with `ble scan`, then `ble connect SCAN_ID`. Run `ble services` to list service UUIDs and `ble services UUID` to list their characteristics. Use `ble read SERVICE CHAR`, `ble write SERVICE CHAR HEX`, or `ble subscribe SERVICE CHAR` followed by `ble poll` to read queued notifications. `ble pair` requests link security when the device requires it. `ble status` and `ble disconnect` report or end the connection.
 
-BLE commands run on a worker task so the TTY loop can continue. The firmware uses one BLE connection and an eight-notification queue. The BLE-enabled XIAO ESP32-C6 build requires a larger app partition such as **No OTA**. Compile with `TTY_BLE=0` to omit BLE on flash-constrained deployments.
+BLE commands run on a worker task so the TTY loop can continue. The manual BLE console uses one connection and an eight-notification queue. The BLE-enabled XIAO ESP32-C6 build requires a larger app partition such as **No OTA**. Compile with `TTY_BLE=0` to omit BLE on flash-constrained deployments.
+
+### Wi-Fi and Bluetooth mesh
+
+Run `mesh create` on one ESP and `mesh join INVITATION` on the other ESPs. The invitation is a shared secret for the mesh. Share it with devices you trust to join and forward traffic. Membership is saved across restarts. Use `mesh invite` to retrieve the invitation or `mesh leave` to remove the saved membership. Each board has a separate mesh ID, shown in `mesh status`.
+
+Enrolled boards broadcast authenticated discovery messages over Wi-Fi LAN and automatically establish BLE connections with nearby enrolled boards. Peers maintain their neighbor state locally and reconnect when a link disappears. An enrolled node forwards traffic across LAN and BLE even while it has no active terminal or GPIO mapping. Packets have a four-hop budget and a per-origin sequence window to suppress copies. `mesh status` shows direct and routed peers, link counters, relay activity, and delivery acknowledgments.
+
+Use `mesh send MESH_ID HEX` to send up to 64 bytes and `mesh receive` to read queued data. Data is encrypted using the mesh secret. The receiver acknowledges accepted messages and the sender retries unacknowledged messages across available paths. For a peer reachable directly by both Wi-Fi and BLE, successive messages alternate their first transmission between the two paths. `mesh paths auto` enables both paths, and `mesh paths lan` or `mesh paths ble` isolates a path for testing. The path preference resets at boot. ESP32-C6 shares radio airtime between Wi-Fi and BLE, so throughput depends on traffic and radio conditions. [Espressif RF coexistence guide](https://docs.espressif.com/projects/esp-idf/en/latest/esp32c6/api-guides/coexist.html)
+
+GPIO sync automatically uses the mesh alongside its other configured paths. To isolate it to the mesh, use `sync listen LED>LED --mesh` and `sync control TTY_ADDRESS --mesh`. The control address is the receiver's usual TTY or private sync address. Mesh relays forward the authenticated GPIO stream, and the receiving ESP still measures round-trip timing and replays the measured pin state.
+
+### RF controls
+
+`rf wifi status` reads back the active Wi-Fi mode, channel, bandwidth, protocol mask, transmit power limit, power-saving mode, and country. Use `rf wifi power DBM`, `rf wifi ps off|min|max`, `rf wifi bandwidth 20|40`, or `rf wifi protocol b|bg|bgn|bgnax` to request a runtime driver setting. Options depend on the ESP and the current association. `rf wifi channel N` configures an idle radio when the SDK permits it. `rf ble COMMAND` exposes the same BLE scan, connection, and GATT operations as `ble COMMAND`.
 
 On the captive portal, open the pin drawer to see live readings and a trace beside each value. Each reading adds one horizontal pixel. Tap a pin to edit its label, mode, output level, or oscillator and see its recent history. The **Buses** and **Profiles** controls open the same I²C, SPI, UART, USB CDC and saved-profile operations available from the terminal. The XIAO ESP32-C6 delivered about 11 samples per second over its setup hotspot in both Chromium and iPhone-emulated WebKit.
 
