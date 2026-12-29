@@ -2817,7 +2817,7 @@ static char *gpioWord(char *&rest){
 // One ESP-to-ESP link, independent of terminal peers. The listener grants
 // only the pin mappings entered locally, using its TTY key or a random key.
 enum SyncMode : uint8_t { SyncOff, SyncListen, SyncControl };
-enum SyncMessage : uint8_t { SyncOpen=1, SyncAccept, SyncSelect, SyncSignal, SyncAck, SyncClose, SyncChallenge, SyncAuth, SyncDenied };
+enum SyncMessage : uint8_t { SyncOpen=1, SyncAccept, SyncSelect, SyncSignal, SyncAck, SyncClose, SyncChallenge, SyncAuth, SyncDenied, SyncProbe };
 static constexpr unsigned syncMaxPins=4, syncNameSize=8;
 static constexpr uint32_t syncInterval=750, syncTimeout=4500, syncHandshakeTimeout=12000;
 static constexpr char syncPrologue[]="esp-tty-gpio-sync-v4";
@@ -3126,6 +3126,16 @@ static struct {
 } syncSignal;
 
 static struct {
+  struct Measurement { int64_t offset; uint32_t rtt; };
+  Measurement samples[6];
+  unsigned nextSample;
+  uint64_t sentAt, lastReply;
+  int64_t offset;
+  uint32_t rtt, transit, jitter, target;
+  bool hasTransit;
+} syncClock;
+
+static struct {
   QueueHandle_t out;
   SemaphoreHandle_t stopped,adcLock;
   esp_timer_handle_t sampler;
@@ -3140,6 +3150,36 @@ static void syncU32(uint8_t *out,uint32_t value){
 }
 static uint32_t syncU32(const uint8_t *in){
   return (uint32_t(in[0])<<24)|(uint32_t(in[1])<<16)|(uint32_t(in[2])<<8)|in[3];
+}
+static void syncProbeClock(uint64_t now){
+  const uint64_t wait=syncClock.lastReply>=syncClock.sentAt?syncInterval*1000:2*syncInterval*1000;
+  if(syncClock.sentAt&&now-syncClock.sentAt<wait)return;
+  uint8_t request[8];
+  syncU64(request,now);
+  if(syncSend(SyncProbe,request,sizeof request))syncClock.sentAt=now;
+}
+static void syncMeasureClock(const uint8_t *body,uint64_t arrived){
+  const uint64_t sent=syncU64(body),remoteReceived=syncU64(body+8),remoteSent=syncU64(body+16);
+  if(!sent||sent!=syncClock.sentAt||sent>=arrived||arrived-sent>syncTimeout*1000||
+      !remoteReceived||remoteSent<remoteReceived||remoteSent>INT64_MAX/2)return;
+  const uint64_t span=arrived-sent,processing=remoteSent-remoteReceived;
+  if(processing>=span)return;
+  if(arrived-syncClock.lastReply>syncTimeout*1000){
+    memset(syncClock.samples,0,sizeof syncClock.samples);
+    syncClock.hasTransit=false;
+  }
+  syncClock.lastReply=arrived;
+  // NTP-style exchange using each end's monotonic clock. Prefer the shortest
+  // recent round trip to reduce the effect of queueing and route asymmetry.
+  auto &sample=syncClock.samples[syncClock.nextSample];
+  sample.offset=((int64_t(sent)-int64_t(remoteReceived))+(int64_t(arrived)-int64_t(remoteSent)))/2;
+  sample.rtt=span-processing;
+  syncClock.nextSample=(syncClock.nextSample+1)%(sizeof syncClock.samples/sizeof sample);
+  const auto *best=&sample;
+  for(const auto &candidate:syncClock.samples)
+    if(candidate.rtt&&candidate.rtt<best->rtt)best=&candidate;
+  syncClock.offset=best->offset;
+  syncClock.rtt=best->rtt;
 }
 static void syncRememberLan(uint32_t address){
   syncLanPeer=IPAddress(address);
@@ -3549,6 +3589,7 @@ static void syncSignalStop(){
   signal.playBegun=signal.timerEnabled=signal.timerRunning=false;
   signal.timer=nullptr;
   portEXIT_CRITICAL(&syncSignalLock);
+  syncClock={};
 }
 static bool syncPlaybackStart(){
   auto &signal=syncSignal;
@@ -3667,6 +3708,51 @@ static void syncSendSignal(){
     if(gpioSync.once)gpioSync.session.next=millis()+syncInterval;
   }
 }
+
+// Called with the playback queue locked. Keep a common time translation for
+// old and new records while slewing the playback clock toward the measured path.
+static void syncSetPlaybackTime(uint64_t base,uint64_t arrival,uint64_t now,bool lan,bool newest){
+  auto &signal=syncSignal;
+  const bool empty=signal.queued==0;
+  const bool needsAnchor=!signal.lastArrival||(empty&&newest&&int64_t(base)+signal.offset<=int64_t(now));
+  if(gpioSync.delayMs||!syncClock.rtt||now-syncClock.lastReply>syncTimeout*1000){
+    if(needsAnchor){
+      signal.delayUs=(gpioSync.delayMs?gpioSync.delayMs:lan?signalLanDelay:signalRelayDelay)*1000;
+      signal.offset=int64_t(arrival)+signal.delayUs-int64_t(base);
+    }
+    return;
+  }
+  if(!newest)return;
+  const auto transit=uint32_t(constrain(int64_t(arrival)-int64_t(base)-syncClock.offset,int64_t(0),int64_t(3000000)));
+  if(syncClock.hasTransit){
+    const auto difference=uint32_t(abs(int(transit)-int(syncClock.transit)));
+    syncClock.jitter=(syncClock.jitter*7+difference+4)/8;
+  }else syncClock.hasTransit=true;
+  syncClock.transit=transit;
+  const auto guard=max<uint32_t>(lan?1200:60000,syncClock.rtt/2);
+  const auto target=min<uint32_t>(3000000,transit+guard+4*syncClock.jitter);
+  // Grow slack immediately in the target estimate and let a passing burst decay.
+  syncClock.target=max<uint32_t>(target,syncClock.target-syncClock.target/32);
+  int64_t correction=syncClock.offset+syncClock.target-signal.offset;
+  if(signal.playBegun&&!empty){
+    const int64_t slew=max<int64_t>(0,int64_t(arrival)-int64_t(signal.lastArrival))/64;
+    correction=constrain(correction,-slew,slew);
+    // If a frame is already out of slack, let the queue absorb the delay in
+    // one step. Preserving the pending edge order avoids dropping a pulse.
+    const int64_t remaining=int64_t(base)+signal.offset+correction-int64_t(now);
+    if(remaining<32)correction+=32-remaining;
+  }
+  if(!empty&&correction){
+    const auto first=int64_t(signal.playback[signal.playHead].at);
+    correction=max(correction,min<int64_t>(0,int64_t(now)+32-first));
+    for(unsigned i=0;i<signal.queued;i++)
+      signal.playback[(signal.playHead+i)%signalCapacity].at=
+        uint64_t(int64_t(signal.playback[(signal.playHead+i)%signalCapacity].at)+correction);
+  }
+  signal.offset+=correction;
+  signal.delayUs=max<int64_t>(0,signal.offset-syncClock.offset);
+}
+
 static void syncReceiveSignal(const uint8_t *body,size_t len,uint64_t arrival,bool lan){
   if((len-signalHeader)%signalRecord||body[16]>2)return;
   const unsigned count=(len-signalHeader)/signalRecord;
@@ -3756,11 +3842,7 @@ static void syncReceiveSignal(const uint8_t *body,size_t len,uint64_t arrival,bo
     }
     const uint64_t now=esp_timer_get_time();
     portENTER_CRITICAL(&syncSignalLock);
-    if(!signal.lastArrival||(!signal.queued&&newest&&int64_t(base)+signal.offset<=int64_t(now))){
-      const unsigned delay=gpioSync.delayMs?gpioSync.delayMs:lan?signalLanDelay:signalRelayDelay;
-      signal.delayUs=delay*1000;
-      signal.offset=int64_t(arrival)+signal.delayUs-int64_t(base);
-    }
+    syncSetPlaybackTime(base,arrival,now,lan,newest);
     if(newest){
       signal.remoteLost=max(signal.remoteLost,syncU32(body+12));
       signal.lastArrival=arrival;
@@ -3820,6 +3902,17 @@ static void syncSignalStatus(String &report){
   snprintf(text,sizeof text,"  signal %lu captured, %lu played, %lu us buffer, %lu capture drops, %lu missing, %lu late, %lu us worst replay lateness\r\n",
     captured,played,delay,drops,missing,late,worst);
   report+=text;
+  if(syncClock.rtt&&esp_timer_get_time()-syncClock.lastReply<=syncTimeout*1000){
+    snprintf(text,sizeof text,"  clock RTT %lu us, estimated uncertainty +/- %lu us, %s\r\n",
+      (unsigned long)syncClock.rtt,(unsigned long)((syncClock.rtt+1)/2),
+      gpioSync.delayMs?"manual buffer":"automatic timing");
+    report+=text;
+    if(!gpioSync.delayMs&&syncClock.target){
+      snprintf(text,sizeof text,"  estimated source-to-replay %lu us, target %lu us, arrival jitter %lu us\r\n",
+        delay,(unsigned long)syncClock.target,(unsigned long)syncClock.jitter);
+      report+=text;
+    }
+  }
   if(syncOwnsDac()||syncSignal.analogMask){
     snprintf(text,sizeof text,"  analog %lu capture or playback errors\r\n",(unsigned long)errors);
     report+=text;
@@ -3898,7 +3991,11 @@ static void syncReceive(const uint8_t *frame,size_t n,uint64_t arrived=0,uint32_
   const size_t len=n-overhead;
   if(kind==SyncClose&&len==0&&(gpioSync.mode==SyncListen?s.authorized:s.selected)){syncDisarm();return;}
   if(gpioSync.mode==SyncControl){
-    if(kind==SyncSelect&&!s.selected){
+    if(kind==SyncProbe&&s.selected&&!gpioSync.once&&len==8){
+      syncU64(body+8,arrived);
+      syncU64(body+16,esp_timer_get_time());
+      syncSend(SyncProbe,body,24);
+    }else if(kind==SyncSelect&&!s.selected){
       s.last=millis();
       syncUseSelection(body,len);
     }else if(kind==SyncDenied&&!s.selected&&len==0){
@@ -3910,6 +4007,8 @@ static void syncReceive(const uint8_t *frame,size_t n,uint64_t arrived=0,uint32_
       s.result=body[0];
       if(gpioSync.once&&!s.result){syncDisarm();gpioSync.detail="Snapshot applied";}
     }
+  }else if(kind==SyncProbe&&s.authorized&&s.applied&&len==24){
+    syncMeasureClock(body,arrived);
   }else if(kind==SyncAuth&&!s.applied){
     if(!s.authorized&&len>=8&&len<=64&&!memchr(body,0,len)){
       if(authUsed&&millis()-authAt<1500){wipe(body,sizeof body);return;}
@@ -4239,7 +4338,10 @@ static void syncService(){
   const uint32_t timeout=s.applied||s.acknowledged?syncTimeout:syncHandshakeTimeout;
   if(s.stage&&millis()-s.last>=timeout)syncResetSession();
   if(!syncLanOpen&&!syncReadyBrokers())return;
-  if(gpioSync.mode!=SyncControl)return;
+  if(gpioSync.mode!=SyncControl){
+    if(s.applied&&syncSignal.playing)syncProbeClock(esp_timer_get_time());
+    return;
+  }
   if(s.stage==2&&s.selected){
     if(!gpioSync.once||(int32_t)(now-s.next)>=0)syncSendSignal();
     return;
