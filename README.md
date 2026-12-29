@@ -215,6 +215,8 @@ Use `mesh send MESH_ID HEX` to send up to 64 bytes and `mesh receive` to read qu
 
 GPIO sync automatically uses the mesh alongside its other configured paths. To isolate it to the mesh, use `sync listen LED>LED --mesh` and `sync control TTY_ADDRESS --mesh`. The control address is the receiver's usual TTY or private sync address. Mesh relays forward the authenticated GPIO stream, and the receiving ESP still measures round-trip timing and replays the measured pin state.
 
+On two XIAO ESP32-C6 boards, bidirectional BLE data and LAN-to-BLE relay passed on hardware. A 2 Hz GPIO replay also continued after both terminals closed. Longer BLE-only GPIO runs exposed intermittent ESP-IDF access faults and restarts.
+
 ### RF controls
 
 `rf wifi status` reads back the active Wi-Fi mode, channel, bandwidth, protocol mask, transmit power limit, power-saving mode, and country. Use `rf wifi power DBM`, `rf wifi ps off|min|max`, `rf wifi bandwidth 20|40`, or `rf wifi protocol b|bg|bgn|bgnax` to request a runtime driver setting. Options depend on the ESP and the current association. `rf wifi channel N` configures an idle radio when the SDK permits it. `rf ble COMMAND` exposes the same BLE scan, connection, and GATT operations as `ble COMMAND`.
