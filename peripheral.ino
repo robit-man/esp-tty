@@ -3489,11 +3489,13 @@ static char *gpioWord(char *&rest){
 // One ESP-to-ESP link, independent of terminal peers. The listener grants
 // only the pin mappings entered locally, using its TTY key or a random key.
 enum SyncMode : uint8_t { SyncOff, SyncListen, SyncControl };
-enum SyncMessage : uint8_t { SyncOpen=1, SyncAccept, SyncSelect, SyncSignal, SyncAck, SyncClose, SyncChallenge, SyncAuth, SyncDenied, SyncProbe };
+enum SyncMessage : uint8_t { SyncOpen=1, SyncAccept, SyncSelect, SyncSignal, SyncAck, SyncClose, SyncChallenge, SyncAuth, SyncDenied, SyncProbe, SyncPlayout };
 static constexpr unsigned syncMaxPins=4, syncNameSize=8;
 static constexpr uint32_t syncInterval=750, syncTimeout=4500, syncHandshakeTimeout=12000;
 static constexpr char syncPrologue[]="esp-tty-gpio-sync-v4";
 static constexpr size_t syncFrameSize=128, syncHeaderSize=5, syncTagSize=16;
+static constexpr uint8_t syncAlignedSelection=0xa1;
+static constexpr unsigned syncMinLeadMs=100,syncMaxLeadMs=2500;
 struct SyncMap {
   char source[syncNameSize];
   uint8_t pin;
@@ -3509,6 +3511,8 @@ struct SyncSession {
   uint8_t opening[49],accept[syncFrameSize],acceptLength;
   uint8_t stage,result;
   uint32_t rxSeq,txSeq,last,next,ackAt;
+  uint32_t nextPlayout;
+  uint16_t leadMs;
   SyncReceiveWindow signals,probes;
   bool applied,selected,acknowledged,authorized;
 };
@@ -3517,10 +3521,11 @@ static struct {
   SyncSession session;
   uint8_t key[32],count,salt[16],verifier[32];
   uint16_t delayMs,dacMv,dacBefore;
-  uint8_t dacAddress;
+  uint8_t dacAddress,mirror;
+  PinSetting mirrorBefore;
   char password[65];
   SyncMode mode;
-  bool once,restoreFailed,passwordSet,meshOnly;
+  bool once,restoreFailed,passwordSet,meshOnly,aligned;
   const char *detail;
   String inputTopic,outputTopic;
 } gpioSync;
@@ -3585,6 +3590,7 @@ static bool syncObservesPin(unsigned i,bool analogOnly){
 }
 
 static bool gpioSyncOwns(unsigned i){
+  if(gpioSync.mode==SyncControl&&gpioSync.aligned&&gpioSync.mirror==i)return true;
   if(gpioSync.mode==SyncListen)
     for(unsigned j=0;j<gpioSync.count;j++)if(!gpioSync.map[j].analog&&gpioSync.map[j].pin==i)return true;
   return false;
@@ -3594,6 +3600,14 @@ static bool syncWriteDac(uint16_t code);
 
 static void syncRestorePins(){
   if(!gpioSync.session.applied)return;
+  if(gpioSync.mode==SyncControl){
+    if(!gpioApply(gpioSync.mirror,gpioSync.mirrorBefore)){
+      gpioSync.restoreFailed=true;
+      gpioApply(gpioSync.mirror,PinSetting{});
+    }
+    gpioSync.session.applied=false;
+    return;
+  }
   for(unsigned j=0;j<gpioSync.count;j++){
     auto &map=gpioSync.map[j];
     if(map.analog){
@@ -3609,7 +3623,7 @@ static void syncRestorePins(){
 }
 static void syncResetSession(bool restore=true){
   syncSignalStop();
-  if(gpioSync.mode==SyncListen&&restore)syncRestorePins();
+  if(restore&&(gpioSync.mode==SyncListen||(gpioSync.mode==SyncControl&&gpioSync.aligned)))syncRestorePins();
   if(gpioSync.mode==SyncControl)gpioSync.count=0;
   syncLanPeer=IPAddress();
   wipe(&gpioSync.session,sizeof gpioSync.session);
@@ -3624,6 +3638,7 @@ static void syncDisarm(bool restore=true){
   gpioSync.passwordSet=false;
   gpioSync.inputTopic="";gpioSync.outputTopic="";
   gpioSync.count=0;gpioSync.dacAddress=0;
+  gpioSync.aligned=false;
   syncLanTag=0;
   gpioSync.mode=SyncOff;
   // Let the socket workers send the final authenticated ACK or close.
@@ -4168,7 +4183,7 @@ static struct {
   int64_t offset;
   uint64_t handlers, paused;
   uint8_t source[syncMaxPins], dest[syncMaxPins], levels[syncMaxPins];
-  uint16_t pwmHint[syncMaxPins], pwmPeriod[syncMaxPins];
+  uint16_t pwmHint[syncMaxPins], pwmPeriod[syncMaxPins], playbackPeriod[syncMaxPins];
   uint8_t pwmProbeMisses[syncMaxPins];
   uint32_t pwmSamples[syncMaxPins], pwmErrors;
   uint64_t lastPwmSample;
@@ -4215,12 +4230,12 @@ static void syncProbeClock(uint64_t now){
   syncU64(request,now);
   if(syncSend(SyncProbe,request,sizeof request))syncClock.sentAt=now;
 }
-static void syncMeasureClock(const uint8_t *body,uint64_t arrived){
+static bool syncMeasureClock(const uint8_t *body,uint64_t arrived){
   const uint64_t sent=syncU64(body),remoteReceived=syncU64(body+8),remoteSent=syncU64(body+16);
   if(!sent||sent!=syncClock.sentAt||sent>=arrived||arrived-sent>syncTimeout*1000||
-      !remoteReceived||remoteSent<remoteReceived||remoteSent>INT64_MAX/2)return;
+      !remoteReceived||remoteSent<remoteReceived||remoteSent>INT64_MAX/2)return false;
   const uint64_t span=arrived-sent,processing=remoteSent-remoteReceived;
-  if(processing>=span)return;
+  if(processing>=span)return false;
   if(arrived-syncClock.lastReply>syncTimeout*1000){
     memset(syncClock.samples,0,sizeof syncClock.samples);
     syncClock.hasTransit=false;
@@ -4237,6 +4252,26 @@ static void syncMeasureClock(const uint8_t *body,uint64_t arrived){
     if(candidate.rtt&&candidate.rtt<best->rtt)best=&candidate;
   syncClock.offset=best->offset;
   syncClock.rtt=best->rtt;
+  return true;
+}
+
+static void syncOfferPlayout(uint32_t now){
+  auto &session=gpioSync.session;
+  if((int32_t)(now-session.nextPlayout)<0)return;
+  unsigned samples=0;
+  uint32_t worst=0;
+  for(const auto &sample:syncClock.samples){
+    if(!sample.rtt)continue;
+    ++samples;
+    worst=max(worst,sample.rtt);
+  }
+  if(samples<3)return;
+  if(!session.leadMs){
+    const auto slack=worst+2*(worst-syncClock.rtt)+240000;
+    session.leadMs=gpioSync.delayMs?gpioSync.delayMs:constrain((slack+999)/1000,400u,syncMaxLeadMs);
+  }
+  const uint8_t body[]={uint8_t(session.leadMs>>8),uint8_t(session.leadMs)};
+  if(syncSend(SyncPlayout,body,sizeof body))session.nextPlayout=now+syncInterval;
 }
 static void syncRememberLan(uint32_t address){
   syncLanPeer=IPAddress(address);
@@ -4595,7 +4630,8 @@ static bool syncPlaySignal(gptimer_handle_t,const gptimer_alarm_event_data_t *in
       if(xQueueSendFromISR(syncAnalog.out,&mv,&wake)!=pdPASS)++syncAnalog.errors;
     }else if(signal.pwmOutputMask&(1u<<sample.pin)){
       const unsigned duty=sample.period?sample.value:sample.value*255;
-      if(gpioWriteDuty(gpioSync.map[sample.pin].pin,duty)&&sample.period)++signal.pwmSamples[sample.pin];
+      const auto pin=gpioSync.mode==SyncControl?gpioSync.mirror:gpioSync.map[sample.pin].pin;
+      if(gpioWriteDuty(pin,duty)&&sample.period&&gpioSync.mode==SyncListen)++signal.pwmSamples[sample.pin];
     }else gpio_set_level((gpio_num_t)signal.dest[sample.pin],sample.value);
     ++signal.played;
     const unsigned overdue=now-sample.at;
@@ -4639,6 +4675,7 @@ static void syncSignalStop(){
   signal.pwmLan=false;
   memset(signal.pwmHint,0,sizeof signal.pwmHint);
   memset(signal.pwmPeriod,0,sizeof signal.pwmPeriod);
+  memset(signal.playbackPeriod,0,sizeof signal.playbackPeriod);
   memset(signal.pwmSamples,0,sizeof signal.pwmSamples);
   memset(signal.pwmProbeMisses,0,sizeof signal.pwmProbeMisses);
   memset(signal.burst,0,sizeof signal.burst);
@@ -4650,6 +4687,7 @@ static void syncSignalStop(){
 }
 static bool syncPlaybackStart(){
   auto &signal=syncSignal;
+  const bool local=gpioSync.mode==SyncControl;
   gptimer_config_t config{};
   config.clk_src=GPTIMER_CLK_SRC_DEFAULT;
   config.direction=GPTIMER_COUNT_UP;
@@ -4671,11 +4709,13 @@ static bool syncPlaybackStart(){
       signal.analogMask|=1u<<j;
       continue;
     }
-    auto output=map.before;
+    const auto pin=local?gpioSync.mirror:map.pin;
+    if(local)gpioSync.mirrorBefore=pinSettings[pin];
+    auto output=local?gpioSync.mirrorBefore:map.before;
     output.mode=PinOut;output.level=0;output.wave=0;output.milliHz=0;
     gpioSync.session.applied=true;
-    if(!gpioApply(map.pin,output))return false;
-    signal.dest[j]=gpioPins[map.pin];
+    if(!gpioApply(pin,output))return false;
+    signal.dest[j]=gpioPins[pin];
   }
   signal.playing=true;
   gpioSync.session.applied=true;
@@ -4688,18 +4728,23 @@ static size_t syncSelectBody(uint8_t *body){
     memcpy(row,gpioSync.map[j].source,syncNameSize);
     row[syncNameSize]=gpioSync.map[j].analog;
   }
-  return gpioSync.count*(syncNameSize+1);
+  const size_t len=gpioSync.count*(syncNameSize+1);
+  if(gpioSync.aligned)body[len]=syncAlignedSelection;
+  return len+gpioSync.aligned;
 }
 static void syncUseSelection(const uint8_t *body,size_t len){
   auto &s=gpioSync.session;
   const unsigned count=len/(syncNameSize+1);
-  bool valid=count&&count<=syncMaxPins&&len%(syncNameSize+1)==0;
+  const unsigned trailer=len%(syncNameSize+1);
+  bool valid=count&&count<=syncMaxPins&&
+    (gpioSync.aligned?(count==1&&trailer==1&&body[len-1]==syncAlignedSelection):trailer==0);
   bool analog=false;
   for(unsigned j=0;valid&&j<count;j++){
     const auto *name=(const char*)body+j*(syncNameSize+1);
     const int pin=name[syncNameSize-1]?-1:gpioNamedPin(name);
     const unsigned type=name[syncNameSize];
     if(pin<0||type>1||gpioReserved(pin)||gpioBusForPin(pin)>=0||
+       (gpioSync.aligned&&(type||pin==gpioSync.mirror))||
        (type&&(analog||gpioAnalogChannel(pin)<0||gpioOutput(pinSettings[pin].mode))))valid=false;
     else{
       gpioSync.map[j].pin=pin;
@@ -4710,7 +4755,7 @@ static void syncUseSelection(const uint8_t *body,size_t len){
   }
   if(valid){
     gpioSync.count=count;
-    if(syncCaptureStart()){
+    if(gpioSync.aligned||syncCaptureStart()){
       s.selected=true;
       gpioSync.detail=nullptr;
       return;
@@ -4719,8 +4764,53 @@ static void syncUseSelection(const uint8_t *body,size_t len){
   uint8_t dummy=0;
   syncSend(SyncClose,&dummy,0);
   syncDisarm();
-  gpioSync.detail="Could not capture the source pin";
+  gpioSync.detail="Source pin or playback mode does not match";
 }
+
+static void syncConfigurePlaybackPwm(unsigned slot,uint16_t period){
+  auto &signal=syncSignal;
+  if(!period||period==signal.playbackPeriod[slot])return;
+  const auto pin=gpioSync.mode==SyncControl?gpioSync.mirror:gpioSync.map[slot].pin;
+  const unsigned mask=1u<<slot;
+  portENTER_CRITICAL(&syncSignalLock);
+  signal.playing=false;
+  portEXIT_CRITICAL(&syncSignalLock);
+  auto setting=pinSettings[pin];
+  setting.mode=PinPWM;
+  setting.wave=WaveSquare;
+  setting.level=max(0,gpioValue(pin))*(signal.pwmOutputMask&mask?1:255);
+  setting.milliHz=(100000000000ULL+period/2)/period;
+  const bool ok=gpioApply(pin,setting);
+  portENTER_CRITICAL(&syncSignalLock);
+  if(ok){
+    signal.playbackPeriod[slot]=period;
+    signal.pwmOutputMask|=mask;
+  }else ++signal.pwmErrors;
+  signal.playing=true;
+  portEXIT_CRITICAL(&syncSignalLock);
+}
+
+static void syncMirrorBatch(const uint8_t *body,unsigned first,unsigned count,unsigned deltaUnit){
+  auto &signal=syncSignal;
+  const uint64_t base=syncU64(body);
+  const uint32_t serial=syncU32(body+8);
+  const auto *last=body+signalHeader+(count-1)*signalRecord;
+  syncConfigurePlaybackPwm(0,(unsigned(last[4])<<8)|last[5]);
+  const uint64_t now=esp_timer_get_time();
+  portENTER_CRITICAL(&syncSignalLock);
+  for(unsigned i=first;i<count;i++){
+    const auto *row=body+signalHeader+i*signalRecord;
+    const uint64_t at=base+((unsigned(row[0])<<8)|row[1])*deltaUnit;
+    if(at<=now||signal.queued==signalCapacity){++signal.late;continue;}
+    const auto period=uint16_t((unsigned(row[4])<<8)|row[5]);
+    if(period&&!signal.pwmOutputMask)continue;
+    signal.playback[(signal.playHead+signal.queued++)%signalCapacity]={at,serial+i,period,
+      uint16_t((unsigned(row[2]&63)<<8)|row[3]),0};
+  }
+  syncArmPlaybackLocked(now);
+  portEXIT_CRITICAL(&syncSignalLock);
+}
+
 static void syncSendSignal(){
   auto &signal=syncSignal;
   const uint64_t now=esp_timer_get_time();
@@ -4753,7 +4843,7 @@ static void syncSendSignal(){
       }
     }
     const auto first=signal.capture[start];
-    syncU64(body,first.at);
+    syncU64(body,first.at+(gpioSync.aligned?uint64_t(gpioSync.session.leadMs)*1000:0));
     syncU32(body+8,first.serial);
     syncU32(body+12,signal.captureLost);
     body[16]=gpioSync.once|(pwmBatch?2:0);
@@ -4770,6 +4860,7 @@ static void syncSendSignal(){
   }
   portEXIT_CRITICAL(&syncSignalLock);
   if(count>overlap&&syncSend(SyncSignal,body,signalHeader+count*signalRecord)){
+    if(gpioSync.aligned)syncMirrorBatch(body,overlap,count,deltaUnit);
     portENTER_CRITICAL(&syncSignalLock);
     if(!gpioSync.once){
       const auto consumed=count-overlap;
@@ -4787,6 +4878,23 @@ static void syncSendSignal(){
 static void syncSetPlaybackTime(uint64_t base,uint64_t arrival,uint64_t now,bool lan,bool newest,bool meshPwm){
   auto &signal=syncSignal;
   const bool empty=signal.queued==0;
+  if(gpioSync.aligned){
+    if(!signal.lastArrival)signal.offset=syncClock.offset;
+    else if(newest){
+      // Discipline the clock without moving the source's presentation deadlines
+      // in response to packet jitter or a change of route.
+      const auto elapsed=arrival>signal.lastArrival?arrival-signal.lastArrival:0;
+      const int64_t slew=elapsed/1024;
+      const int64_t correction=constrain(syncClock.offset-signal.offset,-slew,slew);
+      for(unsigned i=0;i<signal.queued;i++){
+        auto &sample=signal.playback[(signal.playHead+i)%signalCapacity];
+        sample.at=uint64_t(int64_t(sample.at)+correction);
+      }
+      signal.offset+=correction;
+    }
+    signal.delayUs=uint32_t(gpioSync.session.leadMs)*1000;
+    return;
+  }
   const bool needsAnchor=!signal.lastArrival||(empty&&newest&&int64_t(base)+signal.offset<=int64_t(now));
   if(gpioSync.delayMs||!syncClock.rtt||now-syncClock.lastReply>syncTimeout*1000){
     if(needsAnchor){
@@ -4828,6 +4936,7 @@ static void syncSetPlaybackTime(uint64_t base,uint64_t arrival,uint64_t now,bool
 }
 
 static void syncReceiveSignal(const uint8_t *body,size_t len,uint64_t arrival,bool lan,bool meshPath){
+  if(gpioSync.aligned&&!gpioSync.session.leadMs)return;
   if((len-signalHeader)%signalRecord||body[16]>2)return;
   const unsigned count=(len-signalHeader)/signalRecord;
   const unsigned deltaUnit=body[16]==2?4:1;
@@ -4892,27 +5001,7 @@ static void syncReceiveSignal(const uint8_t *body,size_t len,uint64_t arrival,bo
         const auto *row=body+signalHeader+i*signalRecord;
         if(row[4]||row[5])carrier[row[2]>>6]=(unsigned(row[4])<<8)|row[5];
       }
-      for(unsigned slot=0;slot<gpioSync.count;slot++){
-        if(!carrier[slot]||carrier[slot]==signal.pwmPeriod[slot])continue;
-        const auto pin=gpioSync.map[slot].pin;
-        const unsigned mask=1u<<slot;
-        portENTER_CRITICAL(&syncSignalLock);
-        signal.playing=false;
-        portEXIT_CRITICAL(&syncSignalLock);
-        auto setting=gpioSync.map[slot].before;
-        setting.mode=PinPWM;
-        setting.wave=WaveSquare;
-        setting.level=max(0,gpioValue(pin))*(signal.pwmOutputMask&mask?1:255);
-        setting.milliHz=(100000000000ULL+carrier[slot]/2)/carrier[slot];
-        const bool ok=gpioApply(pin,setting);
-        portENTER_CRITICAL(&syncSignalLock);
-        if(ok){
-          signal.pwmPeriod[slot]=carrier[slot];
-          signal.pwmOutputMask|=mask;
-        }else ++signal.pwmErrors;
-        signal.playing=true;
-        portEXIT_CRITICAL(&syncSignalLock);
-      }
+      for(unsigned slot=0;slot<gpioSync.count;slot++)syncConfigurePlaybackPwm(slot,carrier[slot]);
     }
     const uint64_t now=esp_timer_get_time();
     portENTER_CRITICAL(&syncSignalLock);
@@ -4967,12 +5056,16 @@ static void syncSignalStatus(String &report){
   const unsigned long pwmErrors=syncSignal.pwmErrors;
   uint16_t period[syncMaxPins];
   uint32_t samples[syncMaxPins];
-  memcpy(period,syncSignal.pwmPeriod,sizeof period);
+  memcpy(period,gpioSync.mode==SyncListen?syncSignal.playbackPeriod:syncSignal.pwmPeriod,sizeof period);
   memcpy(samples,syncSignal.pwmSamples,sizeof samples);
   portEXIT_CRITICAL(&syncSignalLock);
   snprintf(text,sizeof text,"  signal %lu captured, %lu played, %lu us buffer, %lu capture drops, %lu missing, %lu late, %lu us worst replay lateness\r\n",
     captured,played,delay,drops,missing,late,worst);
   report+=text;
+  if(gpioSync.aligned&&gpioSync.session.leadMs){
+    snprintf(text,sizeof text,"  shared deadline lead %u ms on controller clock\r\n",gpioSync.session.leadMs);
+    report+=text;
+  }
   if(syncClock.rtt&&esp_timer_get_time()-syncClock.lastReply<=syncTimeout*1000){
     snprintf(text,sizeof text,"  clock RTT %lu us, estimated uncertainty +/- %lu us, %s\r\n",
       (unsigned long)syncClock.rtt,(unsigned long)((syncClock.rtt+1)/2),
@@ -5013,7 +5106,7 @@ static void syncReceive(const uint8_t *frame,size_t n,uint64_t arrived=0,uint32_
     }
     if((int32_t)(millis()-s.next)<0)return;
     s.next=millis()+250;
-    uint8_t keys[64],selection[syncMaxPins*(syncNameSize+1)]{};
+    uint8_t keys[64],selection[syncMaxPins*(syncNameSize+1)+1]{};
     s.accept[0]=SyncAccept;
     if(noiseRespond(syncPrologue,gpioSync.key,frame+1,s.accept+1,keys)){
       memcpy(s.rx,keys,32);memcpy(s.tx,keys+32,32);
@@ -5067,6 +5160,17 @@ static void syncReceive(const uint8_t *frame,size_t n,uint64_t arrived=0,uint32_
       syncU64(body+8,arrived);
       syncU64(body+16,esp_timer_get_time());
       syncSend(SyncProbe,body,24);
+    }else if(kind==SyncPlayout&&gpioSync.aligned&&s.selected&&len==2&&!s.leadMs){
+      const unsigned ms=(unsigned(body[0])<<8)|body[1];
+      if(ms>=syncMinLeadMs&&ms<=syncMaxLeadMs){
+        s.leadMs=ms;
+        if(syncPlaybackStart()&&syncCaptureStart())s.last=millis();
+        else{
+          syncSend(SyncClose,body,0);
+          syncDisarm();
+          gpioSync.detail="Could not start local capture and playback";
+        }
+      }
     }else if(kind==SyncSelect&&!s.selected){
       s.last=millis();
       syncUseSelection(body,len);
@@ -5079,8 +5183,8 @@ static void syncReceive(const uint8_t *frame,size_t n,uint64_t arrived=0,uint32_
       s.result=body[0];
       if(gpioSync.once&&!s.result){syncDisarm();gpioSync.detail="Snapshot applied";}
     }
-  }else if(kind==SyncProbe&&s.authorized&&s.applied&&len==24){
-    syncMeasureClock(body,arrived);
+  }else if(kind==SyncProbe&&s.authorized&&(s.applied||gpioSync.aligned)&&len==24){
+    if(syncMeasureClock(body,arrived)&&gpioSync.aligned)s.last=millis();
   }else if(kind==SyncAuth&&!s.applied){
     if(!s.authorized&&len>=8&&len<=64&&!memchr(body,0,len)){
       if(authUsed&&millis()-authAt<1500){wipe(body,sizeof body);return;}
@@ -5414,10 +5518,14 @@ static void syncService(){
   if(!meshLocalLinks()&&(gpioSync.meshOnly||(!syncLanOpen&&!syncReadyBrokers())))return;
   if(gpioSync.mode!=SyncControl){
     if(s.applied&&syncSignal.playing)syncProbeClock(esp_timer_get_time());
+    else if(gpioSync.aligned&&s.authorized){
+      syncProbeClock(esp_timer_get_time());
+      syncOfferPlayout(now);
+    }
     return;
   }
   if(s.stage==2&&s.selected){
-    if(!gpioSync.once||(int32_t)(now-s.next)>=0)syncSendSignal();
+    if((!gpioSync.aligned||s.leadMs)&&(!gpioSync.once||(int32_t)(now-s.next)>=0))syncSendSignal();
     return;
   }
   if((int32_t)(now-s.next)<0)return;
@@ -5479,13 +5587,14 @@ static void syncConsole(Peer &p,char *args){
     output(p,"GPIO sync stopped.\r\n");return;
   }
   if(strcmp(action,"listen")&&strcmp(action,"control")){
-    output(p,"Use sync listen SRC>DST or SRC~DAC_ADDRESS [--delay MS] [--private] [--password PASSWORD], sync control ADDRESS [once] [--password PASSWORD], sync status, or sync stop.\r\n");
+    output(p,"Use sync listen SRC>DST [--mesh] [--aligned], sync control ADDRESS [--mesh] [--mirror PIN], sync status, or sync stop.\r\n");
     return;
   }
   if(!gpioSupported||gpioSync.mode!=SyncOff){output(p,"GPIO unavailable or sync already active.\r\n");return;}
   uint8_t key[busBytes]{};
   unsigned count=0;
-  bool once=false, privateAddress=false, meshOnly=false;
+  bool once=false, privateAddress=false, meshOnly=false, aligned=false;
+  int mirror=-1;
   unsigned delayMs=0,dacAddress=0,dacMv=3300,dacBefore=0;
   const char *password=nullptr;
   const bool listen=!strcmp(action,"listen");
@@ -5506,6 +5615,14 @@ static void syncConsole(Peer &p,char *args){
       continue;
     }
     if(listen&&!strcmp(word,"--private")&&!privateAddress){privateAddress=true;continue;}
+    if(listen&&!strcmp(word,"--aligned")&&!aligned){aligned=true;continue;}
+    if(!listen&&!strcmp(word,"--mirror")&&mirror<0){
+      mirror=gpioNamedPin(gpioWord(args));
+      if(mirror<0||gpioReserved(mirror)||gpioBusForPin(mirror)>=0||!gpioModeAllowed(mirror,PinOut)){
+        wipe(key,sizeof key);output(p,"Use --mirror with an available local output pin.\r\n");return;
+      }
+      aligned=true;continue;
+    }
     if(listen&&!strcmp(word,"--dac-mv")){
       char *value=gpioWord(args),*end=nullptr;
       const auto mv=strtoul(value,&end,10);
@@ -5557,6 +5674,10 @@ static void syncConsole(Peer &p,char *args){
       }
       map.analog=analog;strcpy(map.source,word);++count;
   }
+  if(aligned&&((listen&&(count!=1||dacAddress||(delayMs&&(delayMs<syncMinLeadMs||delayMs>syncMaxLeadMs))))||once)){
+    wipe(key,sizeof key);
+    output(p,"Aligned playback uses one digital or PWM mapping and an optional 100 to 2500 ms delay.\r\n");return;
+  }
   if(listen){
     if(!count){output(p,"Specify at least one source-to-destination mapping.\r\n");return;}
     if(privateAddress)rng(nullptr,key,32);else memcpy(key,psk,32);
@@ -5584,6 +5705,7 @@ static void syncConsole(Peer &p,char *args){
   memcpy(gpioSync.key,key,32);
   wipe(key,sizeof key);
   gpioSync.count=count;gpioSync.delayMs=delayMs;gpioSync.once=once;gpioSync.meshOnly=meshOnly;
+  gpioSync.aligned=aligned;gpioSync.mirror=mirror<0?0:mirror;
   gpioSync.dacAddress=dacAddress;gpioSync.dacMv=dacMv;gpioSync.dacBefore=dacBefore;
   syncLanTag=syncU32(topicDigest)|1u;gpioSync.restoreFailed=false;gpioSync.detail=nullptr;
   gpioSync.mode=listen?SyncListen:SyncControl;
@@ -6497,8 +6619,8 @@ static void submit(Peer &p){
       "mesh create | join | status | send | receive | leave\r\n"
       "rf wifi status | rf ble COMMAND\r\n"
       "pinmap [--live]        Left/Right edits, Up/Down recalls\r\n"
-      "sync listen SRC>DST [--delay MS] [--private] [--password PASS]\r\n"
-      "sync control ADDRESS [once] [--password PASS] | status | stop\r\n"
+      "sync listen SRC>DST [--mesh] [--aligned] [--delay MS] [--private] [--password PASS]\r\n"
+      "sync control ADDRESS [--mesh] [--mirror PIN] [once] [--password PASS] | status | stop\r\n"
 #if TTY_HAS_BLE
       "ble scan | connect | services | read | write | subscribe | poll | pair | disconnect | status\r\n"
 #endif

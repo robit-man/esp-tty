@@ -193,6 +193,16 @@ Edge records carry source timestamps and sequence numbers. The receiver orders t
 
 For a shaped PWM test, run `gpio osc LED sine 2` on the source with `sync listen LED>LED` on the receiver. Sync samples the actual GPIO pad to measure PWM period and duty, then schedules the measured duty on a hardware PWM output. The sampler targets stable carriers from 20 to 500 kHz, with up to 200 measurements per second on LAN or 50 over relays shared across the mappings. Narrow pulses can fall below the capture resolution. The receiver has its own carrier phase. `sync status` reports the carrier and PWM sample counts.
 
+#### Shared playback deadlines
+
+Use this mode to make two outputs mirror the same pin at the same scheduled time. It supports one logic or PWM mapping between two nodes. Both sketches need the shared-deadline feature.
+
+On the receiving ESP, run `sync listen D0>LED --mesh --aligned`. On the controller, run `gpio osc D0 sine 2`, then `sync control ADDRESS --mesh --mirror LED` with the receiver's TTY address. `D0` supplies the measured signal. Both LEDs replay that signal after the negotiated lead. You can also drive D0 from a compatible external source.
+
+The listener measures round-trip timing before playback and offers a lead based on recent link measurements, with a 400 ms automatic minimum. The controller uses its monotonic clock to assign deadlines to the captured samples and schedules those same deadlines for its own LED. The listener translates each deadline into its clock using four-timestamp measurements and gradual clock corrections. The lead stays fixed for the session. `--delay MS` on the listener can set a fixed lead from 100 to 2500 ms. `sync status` reports the lead, round-trip time and local timer lateness. Compare both output pads to measure their relative skew. [RFC 5905 timestamp exchange](https://datatracker.ietf.org/doc/html/rfc5905#section-8) · [RFC 7273 reference clocks](https://datatracker.ietf.org/doc/html/rfc7273#section-4.1)
+
+Two XIAO ESP32-C6 boards negotiated a 400 ms lead over the mesh and replayed about 3,000 samples each over one minute with zero misses or capture drops and both TTY sessions closed. Two comparisons of the hardware PWM duty waveform estimated relative phase differences of 3.5 ms and 1.3 ms. The register reads took up to 2 ms each.
+
 #### Analog voltage
 
 Connect an MCP4725 DAC to the receiving ESP's enabled I²C bus and arm a mapping such as `sync listen D0~0x60 --dac-mv 3300`. The number after `~` is the DAC's I²C address. Set `--dac-mv` to the actual DAC supply voltage in millivolts. Use an ADC-capable input on the source. The source samples calibrated millivolts at a nominal 1 kHz over LAN or 250 Hz over relays, and the remote voltage appears at the DAC output. Wire the DAC for ESP-compatible I²C levels. The bus is reserved for sync while the analog mapping is armed. A session can combine one analog mapping with digital mappings. Analog bandwidth, voltage range, and timing depend on the ADC, DAC, and link. DAC updates are volatile and the previous DAC setting is restored when the live session ends.
