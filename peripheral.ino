@@ -3342,7 +3342,7 @@ static char *gpioWord(char *&rest){
 enum SyncMode : uint8_t { SyncOff, SyncListen, SyncControl };
 enum SyncMessage : uint8_t { SyncOpen=1, SyncAccept, SyncSelect, SyncSignal, SyncAck, SyncClose, SyncChallenge, SyncAuth, SyncDenied };
 static constexpr unsigned syncMaxPins=4, syncNameSize=8;
-static constexpr uint32_t syncInterval=750, syncTimeout=4500;
+static constexpr uint32_t syncInterval=750, syncTimeout=4500, syncHandshakeTimeout=12000;
 static constexpr char syncPrologue[]="esp-tty-gpio-sync-v3";
 static constexpr size_t syncFrameSize=128, syncHeaderSize=5, syncTagSize=16;
 struct SyncMap {
@@ -3489,7 +3489,7 @@ static unsigned syncReadyBrokers(){
   if(generation)for(auto &broker:syncBrokers)if(broker.wanted.load()&&broker.ready.load()==generation)++count;
   return count;
 }
-static bool syncPublish(const uint8_t *frame,size_t n){
+static bool syncPublish(const uint8_t *frame,size_t n,uint32_t replyAddress=0){
   const auto generation=syncBrokerGeneration.load();
   if(n>syncFrameSize)return false;
   bool sent=false;
@@ -3499,8 +3499,20 @@ static bool syncPublish(const uint8_t *frame,size_t n){
     const auto tag=syncLanTag.load();
     memcpy(datagram,&tag,sizeof tag);
     memcpy(datagram+sizeof tag,frame,n);
-    const auto target=known?syncLanPeer:IPAddress(255,255,255,255);
-    sent=syncLan.writeTo(datagram,n+sizeof tag,target,syncLanPort)==n+sizeof tag;
+    const size_t length=n+sizeof tag;
+    if(replyAddress||known){
+      const auto target=replyAddress?IPAddress(replyAddress):syncLanPeer;
+      sent=syncLan.writeTo(datagram,length,target,syncLanPort)==length;
+    }else{
+      if(hasIP()){
+        const IPAddress lan=WiFi.broadcastIP();
+        sent=syncLan.writeTo(datagram,length,lan,syncLanPort,TCPIP_ADAPTER_IF_STA)==length;
+      }
+      if(portal){
+        const IPAddress lan=WiFi.softAPBroadcastIP();
+        if(syncLan.writeTo(datagram,length,lan,syncLanPort,TCPIP_ADAPTER_IF_AP)==length)sent=true;
+      }
+    }
   }
   if(!generation)return sent;
   SyncPacket packet{generation,uint8_t(n),{}};
@@ -3569,7 +3581,7 @@ static bool syncSend(uint8_t kind,const uint8_t *body,size_t n){
   const size_t size=syncSeal(frame,sizeof frame,kind,body,n);
   return size&&syncPublish(frame,size);
 }
-static bool syncRead(const uint8_t *frame,size_t n,uint8_t *body,uint8_t route=0){
+static bool syncRead(const uint8_t *frame,size_t n,uint8_t *body,uint8_t route=0,uint32_t lanAddress=0){
   auto &s=gpioSync.session;
   if(n<syncHeaderSize+syncTagSize)return false;
   uint32_t seq=0;
@@ -3578,12 +3590,18 @@ static bool syncRead(const uint8_t *frame,size_t n,uint8_t *body,uint8_t route=0
   const bool signal=frame[0]==SyncSignal;
   const uint32_t distance=seq<=s.signalSeq?s.signalSeq-seq:0;
   const bool duplicate=signal?(distance>=64||(seq<=s.signalSeq&&(s.signalSeen&(1ULL<<distance)))):seq<s.rxSeq;
-  if(duplicate&&(!route||syncBrokers[route-1].provenAt.load()||
-       (signal?distance>=64:s.rxSeq-seq>8)))return false;
+  const uint32_t now=millis();
+  const uint32_t routeProof=route?syncBrokers[route-1].provenAt.load():0;
+  const bool probeRoute=route&&(!routeProof||(int32_t)(now-routeProof)>=1000);
+  const bool probeLan=lanAddress&&(!uint32_t(syncLanPeer)||now-syncLanLast>=1000);
+  if(duplicate&&((!probeRoute&&!probeLan)||(signal?distance>=64:s.rxSeq-seq>8)))return false;
   uint8_t tag[syncTagSize];
   memcpy(tag,frame+n-syncTagSize,sizeof tag);
   if(!gcm(false,s.rx,seq,frame,syncHeaderSize,frame+syncHeaderSize,n-syncHeaderSize-syncTagSize,body,tag))return false;
-  if(route&&(gpioSync.mode==SyncControl||s.authorized))syncBrokers[route-1].provenAt=millis()|1u;
+  if(gpioSync.mode==SyncControl||s.authorized){
+    if(route)syncBrokers[route-1].provenAt=now|1u;
+    if(lanAddress){syncLanPeer=IPAddress(lanAddress);syncLanLast=now;}
+  }
   if(duplicate)return false;
   if(signal){
     if(seq>s.signalSeq){
@@ -3799,7 +3817,18 @@ static void syncRefreshInput(unsigned i){
   gpio_input_enable(pin);
   gpio_set_intr_type(pin,GPIO_INTR_ANYEDGE);
   portENTER_CRITICAL(&syncSignalLock);
-  if(!(syncSignal.paused&(1ULL<<pin)))gpio_intr_enable(pin);
+  if(!(syncSignal.paused&(1ULL<<pin))){
+    gpio_intr_enable(pin);
+    const auto value=gpio_get_level(pin);
+    const uint64_t at=esp_timer_get_time();
+    for(unsigned j=0;j<syncSignal.countPins;j++){
+      if(!(syncSignal.analogMask&(1u<<j))&&syncSignal.source[j]==pin&&syncSignal.levels[j]!=value){
+        syncSignal.levels[j]=value;
+        ++syncSignal.captured;
+        syncCapturePush(at,j,value);
+      }
+    }
+  }
   portEXIT_CRITICAL(&syncSignalLock);
 }
 static void syncCaptureSnapshot(uint64_t at){
@@ -4142,7 +4171,7 @@ static void syncReceive(const uint8_t *frame,size_t n,uint64_t arrived=0,uint32_
   if(kind==SyncOpen&&gpioSync.mode==SyncListen&&n==sizeof s.opening){
     if(s.stage){
       if(s.acceptLength&&!memcmp(frame,s.opening,n)&&(int32_t)(millis()-s.next)>=0){
-        syncPublish(s.accept,s.acceptLength);
+        syncPublish(s.accept,s.acceptLength,lanAddress);
         s.next=millis()+syncInterval/2;
       }
       return;
@@ -4161,7 +4190,7 @@ static void syncReceive(const uint8_t *frame,size_t n,uint64_t arrived=0,uint32_
         memcpy(s.opening,frame,n);
         s.acceptLength=49+sealed;
         s.stage=2;s.last=millis();
-        syncPublish(s.accept,s.acceptLength);
+        syncPublish(s.accept,s.acceptLength,lanAddress);
       }
     }
     wipe(keys,sizeof keys);
@@ -4176,7 +4205,7 @@ static void syncReceive(const uint8_t *frame,size_t n,uint64_t arrived=0,uint32_
     if((message==SyncSelect||message==SyncChallenge)&&x25519Shared(s.priv,reply,shared)&&
        noiseSecond(false,reply,ck,h,shared,keys)){
       memcpy(s.tx,keys,32);memcpy(s.rx,keys+32,32);
-      if(syncRead(frame+49,n-49,body,route)){
+      if(syncRead(frame+49,n-49,body,route,lanAddress)){
         s.stage=2;s.last=millis();
         wipe(s.priv,32);wipe(s.ck,32);wipe(s.hash,32);
         if(lanAddress)syncRememberLan(lanAddress);
@@ -4194,9 +4223,8 @@ static void syncReceive(const uint8_t *frame,size_t n,uint64_t arrived=0,uint32_
     wipe(keys,sizeof keys);wipe(shared,sizeof shared);wipe(ck,sizeof ck);
     return;
   }
-  if(s.stage!=2||n<overhead||n-overhead>sizeof body||!syncRead(frame,n,body,route))return;
+  if(s.stage!=2||n<overhead||n-overhead>sizeof body||!syncRead(frame,n,body,route,lanAddress))return;
   const size_t len=n-overhead;
-  if(lanAddress&&(gpioSync.mode==SyncControl||s.authorized))syncRememberLan(lanAddress);
   if(kind==SyncClose&&len==0&&(gpioSync.mode==SyncListen?s.authorized:s.selected)){syncDisarm();return;}
   if(gpioSync.mode==SyncControl){
     if(kind==SyncSelect&&!s.selected){
@@ -4537,7 +4565,8 @@ static void syncService(){
       syncReceive(incoming.bytes,incoming.length,incoming.arrival,incoming.lanAddress,incoming.route);
     if(!gpioSync.mode)return;
   }
-  if(s.stage&&millis()-s.last>=syncTimeout)syncResetSession();
+  const uint32_t timeout=s.applied||s.acknowledged?syncTimeout:syncHandshakeTimeout;
+  if(s.stage&&millis()-s.last>=timeout)syncResetSession();
   if(!syncLanOpen&&!syncReadyBrokers())return;
   if(gpioSync.mode!=SyncControl)return;
   if(s.stage==2&&s.selected){
