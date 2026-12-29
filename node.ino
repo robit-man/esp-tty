@@ -72,6 +72,8 @@
 #include <SPI.h>
 #endif
 #include <esp_random.h>
+#include <esp_system.h>
+#include <functional>
 #include <mbedtls/md.h>
 #include <mbedtls/error.h>
 #include <mbedtls/sha256.h>
@@ -87,6 +89,16 @@
 #include <time.h>
 #include <miniz.h>
 
+#if CONFIG_IDF_TARGET_ESP32C6 && defined(TTY_C6_BAD_SRAM_WORD)
+#include <heap_memory_layout.h>
+#include <soc/soc.h>
+static_assert(TTY_C6_BAD_SRAM_WORD>=SOC_ROM_STACK_START&&TTY_C6_BAD_SRAM_WORD<SOC_DIRAM_DRAM_HIGH&&
+              !(TTY_C6_BAD_SRAM_WORD%4),"TTY_C6_BAD_SRAM_WORD must be an aligned word above the ROM stack");
+// Exclude a verified defective SRAM word before ESP-IDF creates its heaps.
+static constexpr intptr_t ttySramRegion=TTY_C6_BAD_SRAM_WORD&~intptr_t(31);
+SOC_RESERVE_MEMORY_REGION(ttySramRegion,ttySramRegion+32,tty_bad_sram);
+#endif
+
 #if defined(__GNUC__) && __GNUC__ >= 12
 #pragma GCC optimize("Oz")
 #endif
@@ -99,6 +111,7 @@ struct PinStore;
 struct BoardMapCell;
 struct SyncSignalSample;
 struct MeshPacket;
+struct MeshBleCandidate;
 struct MeshPeer;
 #if TTY_HAS_BLE
 struct BleJob;
@@ -214,7 +227,7 @@ static bool nostrTagged(const char *tag,const uint8_t *p,size_t n,uint8_t out[32
 static bool nostrKey();
 static bool nostrEvent(const String &topic,const uint8_t *data,size_t n,bool probe);
 static bool nostrMakeKey(uint8_t *secret,uint8_t *pub);
-static bool nostrSend(WebSocketsClient &client,const uint8_t *secret,const uint8_t *pub,const char *topic,
+static bool nostrSend(const std::function<bool(String&)> &transmit,const uint8_t *secret,const uint8_t *pub,const char *topic,
   const uint8_t *data,size_t n,uint8_t *b64,size_t capacity,String *sentId);
 static void nostrConnected();
 static void nostrFeed(const uint8_t *data,size_t n);
@@ -1434,7 +1447,7 @@ static void relayDiagnostic(const String &message){
 }
 class DiagnosticWebSocket : public WebSocketsClient {
 public:
-  void poll(){
+  String poll(){
     unsigned long before=_lastConnectionFail;
     WebSocketsClient::loop();
     // In the upstream library a failed TCP/TLS connect leaves its SSL client
@@ -1451,27 +1464,154 @@ public:
         _client.ssl->setCiphers(rsaSuites);
         _client.ssl->setHandshakeTimeout(5);
         if(_client.ssl->connect(_host.c_str(),_port,WEBSOCKETS_TCP_TIMEOUT)){
-          relayDiagnostic("TLS connected using ECDHE-RSA");
           _lastConnectionFail=0;
           connectedCb();
-          return;
+          return "TLS connected using ECDHE-RSA";
         }
         _lastConnectionFail=millis();
       }
 #endif
-      if(code==-0x2700)relayDiagnostic("TLS certificate verification failed (-9984); check UTC and network interception");
-      else if(code)relayDiagnostic("TCP/TLS error "+String(code)+" (check serial)");
-      else relayDiagnostic("TCP/TLS connection failed (DNS, firewall or timeout)");
       if(code)localLog().printf("SSL lastError %d: %.95s\n",code,error);
+      if(code==-0x2700)return "TLS certificate verification failed (-9984); check UTC and network interception";
+      if(code)return "TCP/TLS error "+String(code)+" (check serial)";
+      return "TCP/TLS connection failed (DNS, firewall or timeout)";
+    }
+    return "";
+  }
+  void close(){
+    disconnect();
+    if(_client.status==WSC_NOT_CONNECTED&&_client.tcp){
+      delete _client.tcp;_client.tcp=nullptr;_client.ssl=nullptr;
     }
   }
 };
-Preferences prefs; TinyHttp http(80); AsyncUDP dns; DiagnosticWebSocket ws;
+Preferences prefs; TinyHttp http(80); AsyncUDP dns;
 uint8_t seed[32], psk[32];
 String keyHex, address, headers, path, apName, csrf, meshTopic;
 bool portal=false, tunnel=false, relayReady=false, fsOK=false, allowPeers=false;
 uint32_t joinAt=0, authAt=0;
 bool authUsed=false;
+
+// Socket reads, writes, DNS and TLS can block. A single worker owns the
+// transport. The loop still owns the relay protocol, GPIO and terminal peers.
+class PrimaryWebSocket {
+  struct Config { uint32_t generation; unsigned route; const uint8_t *bundle; size_t bundleSize; };
+  struct Message { uint32_t generation; WStype_t type; uint8_t *data; size_t size; };
+  QueueHandle_t settings=nullptr,incoming=nullptr,outgoing=nullptr;
+  TaskHandle_t worker=nullptr;
+  uint32_t nextGeneration=0;
+  std::atomic<uint32_t> wanted{},connected{},failed{};
+
+  static void run(void *arg){static_cast<PrimaryWebSocket*>(arg)->run();}
+  void run(){
+    DiagnosticWebSocket socket;
+    Config active{};
+    socket.onEvent([&](WStype_t type,uint8_t *data,size_t size){
+      if(active.generation!=wanted.load())return;
+      if(type==WStype_CONNECTED)connected=active.generation;
+      else if(type==WStype_DISCONNECTED)connected=0;
+      else if(type==WStype_PING||type==WStype_PONG||type==WStype_ERROR)return;
+      if(!enqueue(incoming,active.generation,type,data,size))failed=active.generation;
+    });
+    for(;;){
+      ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(8));
+      Config config{};
+      const bool reconfigure=xQueueReceive(settings,&config,0)==pdPASS;
+      if(active.generation&&(reconfigure||active.generation!=wanted.load()||active.generation==failed.load())){
+        socket.close();
+        active={};
+      }
+      if(reconfigure&&config.generation==wanted.load()){
+        active=config;
+        const auto &route=ROUTES[active.route];
+        String target=route.path;
+        if(route.kind==RELAY_ROUTE){if(target.endsWith("/"))target.remove(target.length()-1);target+=path;}
+        socket.beginSslWithBundle(route.host,route.port,target.c_str(),active.bundle,active.bundleSize,
+          route.kind==MQTT_ROUTE?"mqtt":route.kind==STOMP_ROUTE?"v12.stomp":"");
+        socket.setExtraHeaders(route.kind==RELAY_ROUTE?headers.c_str():"");
+        socket.setReconnectInterval(2000);
+        socket.enableHeartbeat(20000,5000,2);
+      }
+      if(active.generation){
+        const String diagnostic=socket.poll();
+        if(diagnostic.length()&&active.generation==wanted.load())
+          enqueue(incoming,active.generation,WStype_ERROR,(const uint8_t*)diagnostic.c_str(),diagnostic.length());
+      }
+      Message message;
+      for(unsigned i=0;i<8&&xQueueReceive(outgoing,&message,0)==pdPASS;i++){
+        if(message.generation==active.generation&&message.generation==wanted.load()&&
+            message.generation==connected.load()&&message.generation!=failed.load()){
+          const bool sent=message.type==WStype_BIN?socket.sendBIN(message.data,message.size):
+            socket.sendTXT(message.data,message.size);
+          if(!sent)failed=active.generation;
+        }
+        free(message.data);
+      }
+    }
+  }
+  static bool enqueue(QueueHandle_t queue,uint32_t generation,WStype_t type,const uint8_t *data,size_t size){
+    uint8_t *copy=nullptr;
+    if(size){
+      if(!data||size>WEBSOCKETS_MAX_DATA_SIZE||ESP.getFreeHeap()<HEAP_RESERVE+size+1)return false;
+      copy=(uint8_t*)malloc(size+1);
+      if(!copy)return false;
+      memcpy(copy,data,size);
+      copy[size]=0;
+    }
+    const Message message{generation,type,copy,size};
+    if(xQueueSend(queue,&message,0)==pdPASS)return true;
+    free(copy);
+    return false;
+  }
+  bool send(WStype_t type,const uint8_t *data,size_t size){
+    const auto generation=wanted.load();
+    if(!generation||generation!=connected.load()||generation==failed.load()||
+        !enqueue(outgoing,generation,type,data,size))return false;
+    xTaskNotifyGive(worker);
+    return true;
+  }
+public:
+  bool begin(unsigned route,const uint8_t *bundle,size_t bundleSize){
+    if(!worker){
+      if(!settings)settings=xQueueCreate(1,sizeof(Config));
+      if(!incoming)incoming=xQueueCreate(8,sizeof(Message));
+      if(!outgoing)outgoing=xQueueCreate(16,sizeof(Message));
+      if(!settings||!incoming||!outgoing||xTaskCreate(run,"tty-relay",7168,this,1,&worker)!=pdPASS)return false;
+    }
+    if(!++nextGeneration)++nextGeneration;
+    const Config config{nextGeneration,route,bundle,bundleSize};
+    wanted=config.generation;
+    xQueueOverwrite(settings,&config);
+    xTaskNotifyGive(worker);
+    return true;
+  }
+  void disconnect(){
+    wanted=0;
+    connected=0;
+    if(worker)xTaskNotifyGive(worker);
+  }
+  bool isConnected() const{
+    const auto generation=wanted.load();
+    return generation&&generation==connected.load()&&generation!=failed.load();
+  }
+  bool sendBIN(const uint8_t *data,size_t size){return send(WStype_BIN,data,size);}
+  bool sendTXT(const uint8_t *data,size_t size){return send(WStype_TEXT,data,size);}
+  bool sendTXT(const String &data){return sendTXT((const uint8_t*)data.c_str(),data.length());}
+  bool sendTXT(const char *data){return sendTXT((const uint8_t*)data,strlen(data));}
+  bool poll(){
+    Message message;
+    for(unsigned i=0;incoming&&i<8&&xQueueReceive(incoming,&message,0)==pdPASS;i++){
+      if(message.generation==wanted.load()){
+        if(message.type==WStype_ERROR)relayDiagnostic((const char*)message.data);
+        else event(message.type,message.data,message.size);
+      }
+      free(message.data);
+    }
+    const auto generation=wanted.load();
+    return generation&&generation!=failed.load();
+  }
+};
+static PrimaryWebSocket ws;
 
 static void wipe(void *p,size_t n){mbedtls_platform_zeroize(p,n);}
 static int rng(void*,unsigned char *p,size_t n){esp_fill_random(p,n);return 0;}
@@ -1543,7 +1683,11 @@ static bool deriveIdentity(){
 static bool passwordKey(const char *s,const uint8_t *salt,uint8_t out[32]){return mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA256,(const uint8_t*)s,strlen(s),salt,16,ITER,32,out)==0;}
 
 // Exact Noise_NNpsk0_25519_AESGCM_SHA256 / tty-websocket-v2 primitives.
-static bool mixHash(uint8_t h[32],const uint8_t *p,size_t n){mbedtls_sha256_context c;mbedtls_sha256_init(&c);int r=mbedtls_sha256_starts(&c,0);if(!r)r=mbedtls_sha256_update(&c,h,32);if(!r)r=mbedtls_sha256_update(&c,p,n);if(!r)r=mbedtls_sha256_finish(&c,h);mbedtls_sha256_free(&c);return !r;}
+static bool mixHash(uint8_t h[32],const uint8_t *p,size_t n){
+  mbedtls_sha256_context c;mbedtls_sha256_init(&c);
+  int r=mbedtls_sha256_starts(&c,0);if(!r)r=mbedtls_sha256_update(&c,h,32);if(!r)r=mbedtls_sha256_update(&c,p,n);if(!r)r=mbedtls_sha256_finish(&c,h);
+  mbedtls_sha256_free(&c);return !r;
+}
 static bool hk(const uint8_t ck[32],const uint8_t *p,size_t n,uint8_t *out,size_t count){static const uint8_t empty=0;return mbedtls_hkdf(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),ck,32,n?p:&empty,n,&empty,0,out,count*32)==0;}
 static bool gcm(bool enc,const uint8_t *key,uint32_t seq,const uint8_t *aad,size_t al,const uint8_t *in,size_t n,uint8_t *out,uint8_t *tag){
   uint8_t nonce[12]{};for(int i=0;i<4;i++)nonce[11-i]=(uint8_t)(seq>>(8*i));
@@ -1616,7 +1760,7 @@ static bool noise(Peer &p,const uint8_t *msg,uint8_t reply[48]){
   wipe(keys,sizeof keys);return ok;
 }
 
-// All socket callbacks and filesystem writes run on Arduino's loop task.
+// Terminal state and filesystem writes belong to Arduino's loop task.
 static void drop(Peer &p,bool notify){
   if(p.stage==4)rosterDirty=true;
   for(auto *command:p.commands)free(command);
@@ -2831,12 +2975,16 @@ struct SyncMap {
   bool analog;
   PinSetting before;
 };
+struct SyncReceiveWindow {
+  uint32_t newest;
+  uint64_t seen;
+};
 struct SyncSession {
   uint8_t rx[32],tx[32],priv[32],ck[32],hash[32];
   uint8_t opening[49],accept[syncFrameSize],acceptLength;
   uint8_t stage,result;
-  uint32_t rxSeq,txSeq,last,next,signalSeq,ackAt;
-  uint64_t signalSeen;
+  uint32_t rxSeq,txSeq,last,next,ackAt;
+  SyncReceiveWindow signals,probes;
   bool applied,selected,acknowledged,authorized;
 };
 static struct {
@@ -2973,15 +3121,17 @@ static constexpr uint8_t meshLanLinks=MeshSta|MeshAp, meshBleLinks=MeshBleCentra
 static constexpr unsigned meshHeader=30, meshTagSize=16, meshFrameMax=meshHeader+syncFrameSize+meshTagSize;
 static constexpr unsigned meshDataMax=busBytes, meshHopLimit=4, meshPeerLimit=16;
 static constexpr uint16_t meshPort=21566;
+static constexpr uint16_t meshNoIngress=UINT16_MAX;
 static constexpr uint32_t meshPeerLifetime=11000;
 struct MeshPacket {
   uint64_t arrival;
-  uint32_t generation;
+  uint32_t generation,lanAddress;
+  uint16_t ingress;
   uint8_t link,length,bytes[meshFrameMax];
 };
 struct MeshPeer {
   uint64_t id,epoch,seen;
-  uint32_t serial,last,pathAt[4];
+  uint32_t serial,last,pathAt[4],lanAddress[2];
   uint8_t paths;
 };
 struct MeshDataRecord {
@@ -3007,12 +3157,14 @@ static struct {
 } mesh;
 static AsyncUDP meshUdp;
 static bool meshUdpOpen;
+static uint8_t meshLanPaths;
 static QueueHandle_t meshIncoming,meshDataInbox;
 static std::atomic<uint32_t> meshActive{};
 static uint32_t meshGeneration;
 static uint8_t meshPolicy=meshLanLinks|meshBleLinks;
 #if TTY_HAS_BLE
 static QueueHandle_t meshBleOutgoing;
+static TaskHandle_t bleWorkerHandle;
 static std::atomic<uint8_t> meshBlePaths{};
 static portMUX_TYPE meshBleConfigLock=portMUX_INITIALIZER_UNLOCKED;
 static struct { uint64_t room,id; } meshBleConfig;
@@ -3038,32 +3190,53 @@ static bool meshOriginKey(uint64_t epoch,uint8_t out[32]){
 }
 static uint8_t meshLocalLinks(){
   if(!meshActive.load())return 0;
-  uint8_t paths=meshUdpOpen?((hasIP()?MeshSta:0)|(portal?MeshAp:0)):0;
+  uint8_t paths=meshLanPaths;
 #if TTY_HAS_BLE
   paths|=meshBlePaths.load();
 #endif
   return paths&meshPolicy;
 }
-static bool meshEnqueue(const uint8_t *data,size_t n,uint8_t link,uint32_t generation){
+static bool meshEnqueue(const uint8_t *data,size_t n,uint8_t link,uint32_t generation,
+    uint16_t ingress=meshNoIngress,uint32_t lanAddress=0){
   if(!generation||!meshIncoming||n<meshHeader+meshTagSize||n>meshFrameMax)return false;
-  MeshPacket packet{uint64_t(esp_timer_get_time()),generation,link,uint8_t(n),{}};
+  MeshPacket packet{uint64_t(esp_timer_get_time()),generation,lanAddress,ingress,link,uint8_t(n),{}};
   memcpy(packet.bytes,data,n);
   return xQueueSend(meshIncoming,&packet,0)==pdPASS;
 }
 static uint8_t meshEmit(MeshPacket &packet,uint8_t paths){
   uint8_t sent=0;
   for(const auto link:{MeshSta,MeshAp})if(paths&link){
-    const auto ip=link==MeshSta?WiFi.broadcastIP():WiFi.softAPBroadcastIP();
+    const auto index=meshLinkIndex(link);
     const auto iface=link==MeshSta?TCPIP_ADAPTER_IF_STA:TCPIP_ADAPTER_IF_AP;
-    if(meshUdp.writeTo(packet.bytes,packet.length,ip,meshPort,iface)==packet.length){
-      sent|=link;
-      ++mesh.tx[meshLinkIndex(link)];
+    bool unicast=false;
+    if((packet.bytes[0]&15)!=MeshHello){
+      const auto now=millis();
+      const auto destination=syncU64(packet.bytes+22);
+      for(const auto &peer:mesh.peers){
+        if(!peer.lanAddress[index]||now-peer.pathAt[index]>=meshPeerLifetime)continue;
+        // A direct data destination needs one copy. All LAN neighbors can
+        // help route an opaque sync rendezvous or a multihop packet.
+        if((packet.bytes[0]&15)!=MeshSync&&peer.id!=destination)continue;
+        if(meshUdp.writeTo(packet.bytes,packet.length,IPAddress(peer.lanAddress[index]),meshPort,iface)==packet.length){
+          unicast=true;
+          ++mesh.tx[index];
+        }
+      }
+    }
+    if(unicast)sent|=link;
+    else{
+      const auto ip=link==MeshSta?WiFi.broadcastIP():WiFi.softAPBroadcastIP();
+      if(meshUdp.writeTo(packet.bytes,packet.length,ip,meshPort,iface)==packet.length){
+        sent|=link;
+        ++mesh.tx[index];
+      }
     }
   }
 #if TTY_HAS_BLE
   if((paths&meshBleLinks)&&meshBleOutgoing){
     packet.link=paths&meshBleLinks;
     if(xQueueSend(meshBleOutgoing,&packet,0)==pdPASS){
+      if(bleWorkerHandle)xTaskNotifyGive(bleWorkerHandle);
       sent|=packet.link;
       if(packet.link&MeshBleCentral)++mesh.tx[2];
       if(packet.link&MeshBlePeripheral)++mesh.tx[3];
@@ -3083,7 +3256,7 @@ static bool meshPublish(uint8_t kind,uint64_t destination,const uint8_t *body,si
   const uint32_t generation=meshActive.load();
   paths&=meshLocalLinks();
   if(!generation||!paths||size>syncFrameSize||mesh.sequence==UINT32_MAX)return false;
-  MeshPacket packet{0,generation,0,uint8_t(meshHeader+size+meshTagSize),{}};
+  MeshPacket packet{0,generation,0,meshNoIngress,0,uint8_t(meshHeader+size+meshTagSize),{}};
   auto *frame=packet.bytes;
   frame[0]=0x10|kind;frame[1]=meshHopLimit;
   syncU64(frame+2,mesh.epoch);
@@ -3173,21 +3346,24 @@ static void meshReceiveData(const uint8_t *frame,unsigned size,uint64_t origin,u
 }
 static void meshReceive(MeshPacket &packet,uint32_t now){
   auto *frame=packet.bytes;
+  const uint64_t origin=syncU64(frame+10);
+  if(origin==mesh.id)return;
   uint8_t mac[32];
   if((frame[0]>>4)!=1||!frame[1]||frame[1]>meshHopLimit||
       !meshMac(mesh.authKey,frame,packet.length-meshTagSize,mac)||
       !equal(mac,frame+packet.length-meshTagSize,meshTagSize)){
     ++mesh.rejected;return;
   }
-  const uint64_t epoch=syncU64(frame+2),origin=syncU64(frame+10),destination=syncU64(frame+22);
+  const uint64_t epoch=syncU64(frame+2),destination=syncU64(frame+22);
   const uint32_t serial=meshGet32(frame+18);
   const unsigned kind=frame[0]&15,size=packet.length-meshHeader-meshTagSize;
-  if(!epoch||!origin||origin==mesh.id||!serial||kind<MeshHello||kind>MeshReceipt)return;
+  if(!epoch||!origin||!serial||kind<MeshHello||kind>MeshReceipt)return;
   auto &peer=meshObserve(origin,epoch,now);
   const auto index=meshLinkIndex(packet.link);
   if(frame[1]==meshHopLimit){
     peer.paths|=packet.link;
     peer.pathAt[index]=now;
+    if(index<2)peer.lanAddress[index]=packet.lanAddress;
   }
   if(!meshMarkSeen(peer,serial)){++mesh.duplicates;return;}
   ++mesh.rx[index];
@@ -3212,8 +3388,7 @@ static void meshReceive(MeshPacket &packet,uint32_t now){
   if(frame[1]>1){
     const uint8_t paths=meshLocalLinks()&~(packet.link==MeshBlePeripheral?0:packet.link);
     if(paths){
-      // Server notifications can reach the ingress peripheral again. The
-      // origin/epoch/sequence window discards that copy before any forwarding.
+      // The BLE worker forwards incoming central writes to other subscribers.
       --frame[1];
       if(meshSeal(packet)&&meshEmit(packet,paths))++mesh.forwarded;
     }
@@ -3250,6 +3425,7 @@ static bool meshConfigure(const uint8_t key[32]){
 }
 static void meshLeave(){
   meshActive=0;
+  meshLanPaths=0;
   if(meshUdpOpen){meshUdp.close();meshUdpOpen=false;}
   if(meshIncoming)xQueueReset(meshIncoming);
   if(meshDataInbox)xQueueReset(meshDataInbox);
@@ -3264,17 +3440,18 @@ static void meshLoad(){
 static void meshService(){
   const auto generation=meshActive.load();
   if(!generation)return;
-  const bool online=hasIP()||portal;
-  if(meshUdpOpen&&!online){meshUdp.close();meshUdpOpen=false;}
-  if(!meshUdpOpen&&online){
+  const uint8_t paths=(WiFi.STA.hasIP()?MeshSta:0)|(portal?MeshAp:0);
+  if(meshUdpOpen&&!paths){meshUdp.close();meshUdpOpen=false;}
+  if(!meshUdpOpen&&paths){
     meshUdp.onPacket([](AsyncUDPPacket &packet){
-      const auto ip=packet.remoteIP();
-      if(ip==WiFi.localIP()||ip==WiFi.softAPIP())return;
-      const bool ap=portal&&sameSubnet(ip,WiFi.softAPIP(),IPAddress(255,255,255,0));
-      meshEnqueue(packet.data(),packet.length(),ap?MeshAp:MeshSta,meshActive.load());
+      const auto iface=packet.interface();
+      if(iface==TCPIP_ADAPTER_IF_STA||iface==TCPIP_ADAPTER_IF_AP)
+        meshEnqueue(packet.data(),packet.length(),iface==TCPIP_ADAPTER_IF_AP?MeshAp:MeshSta,
+          meshActive.load(),meshNoIngress,uint32_t(packet.remoteIP()));
     });
     meshUdpOpen=meshUdp.listen(meshPort);
   }
+  meshLanPaths=meshUdpOpen?paths:0;
 #if TTY_HAS_BLE
   if(meshBleOutgoing)bleStartWorker();
 #endif
@@ -3282,10 +3459,10 @@ static void meshService(){
   MeshPacket packet;
   for(unsigned i=0;i<10&&xQueueReceive(meshIncoming,&packet,0)==pdPASS;i++)
     if(packet.generation==generation&&(packet.link&meshPolicy))meshReceive(packet,now);
-  const auto paths=meshLocalLinks();
+  const auto activePaths=meshLocalLinks();
   if(!mesh.lastHello||now-mesh.lastHello>=1800){
     mesh.lastHello=now|1u;
-    meshPublish(MeshHello,0,nullptr,0,paths);
+    meshPublish(MeshHello,0,nullptr,0,activePaths);
   }
   for(auto &pending:mesh.outgoing){
     if(!pending.message||(int32_t)(now-pending.due)<0)continue;
@@ -3293,10 +3470,10 @@ static void meshService(){
       wipe(&pending,sizeof pending);++mesh.failed;continue;
     }
     pending.due=now+800;
-    uint8_t selected=paths;
+    uint8_t selected=activePaths;
     auto *peer=meshFindPeer(pending.destination);
     if(!pending.attempts&&peer){
-      const auto direct=meshFreshPaths(*peer,now)&paths;
+      const auto direct=meshFreshPaths(*peer,now)&activePaths;
       if((direct&meshLanLinks)&&(direct&meshBleLinks)){
         mesh.striped=!mesh.striped;
         selected=direct&(mesh.striped?meshLanLinks:meshBleLinks);
@@ -3415,14 +3592,16 @@ static bool syncRead(const uint8_t *frame,size_t n,uint8_t *body,uint8_t route=0
   uint32_t seq=0;
   for(unsigned i=1;i<syncHeaderSize;i++)seq=(seq<<8)|frame[i];
   if(seq==UINT32_MAX)return false;
-  const bool signal=frame[0]==SyncSignal;
-  const uint32_t distance=seq<=s.signalSeq?s.signalSeq-seq:0;
-  const bool duplicate=signal?(distance>=64||(seq<=s.signalSeq&&(s.signalSeen&(1ULL<<distance)))):seq<s.rxSeq;
+  // Clock replies can take a different path from ACKs. Apply replay
+  // protection without requiring clock traffic to arrive in ACK order.
+  auto *window=frame[0]==SyncSignal?&s.signals:frame[0]==SyncProbe?&s.probes:nullptr;
+  const uint32_t distance=window?(seq<=window->newest?window->newest-seq:0):(seq<s.rxSeq?s.rxSeq-seq:0);
+  const bool duplicate=window?(distance>=64||(window->seen&(1ULL<<distance)&&seq<=window->newest)):distance!=0;
   const uint32_t now=millis();
   const uint32_t routeProof=route?syncBrokers[route-1].provenAt.load():0;
   const bool probeRoute=route&&(!routeProof||(int32_t)(now-routeProof)>=1000);
   const bool probeLan=lanAddress&&(!uint32_t(syncLanPeer)||now-syncLanLast>=1000);
-  if(duplicate&&((!probeRoute&&!probeLan)||(signal?distance>=64:s.rxSeq-seq>8)))return false;
+  if(duplicate&&((!probeRoute&&!probeLan)||(window?distance>=64:distance>8)))return false;
   uint8_t tag[syncTagSize];
   memcpy(tag,frame+n-syncTagSize,sizeof tag);
   if(!gcm(false,s.rx,seq,frame,syncHeaderSize,frame+syncHeaderSize,n-syncHeaderSize-syncTagSize,body,tag))return false;
@@ -3431,13 +3610,13 @@ static bool syncRead(const uint8_t *frame,size_t n,uint8_t *body,uint8_t route=0
     if(lanAddress){syncLanPeer=IPAddress(lanAddress);syncLanLast=now;}
   }
   if(duplicate)return false;
-  if(signal){
-    if(seq>s.signalSeq){
-      const auto advance=seq-s.signalSeq;
-      s.signalSeen=advance<64?s.signalSeen<<advance:0;
-      s.signalSeq=seq;
+  if(window){
+    if(seq>window->newest){
+      const auto advance=seq-window->newest;
+      window->seen=advance<64?window->seen<<advance:0;
+      window->newest=seq;
     }
-    s.signalSeen|=1ULL<<distance;
+    window->seen|=1ULL<<distance;
   }else s.rxSeq=seq+1;
   return true;
 }
@@ -3445,6 +3624,8 @@ static constexpr unsigned signalCapacity=256, signalHeader=17, signalRecord=6;
 static constexpr unsigned signalMaxRecords=(syncFrameSize-syncHeaderSize-syncTagSize-signalHeader)/signalRecord;
 static constexpr uint16_t signalLanDelay=35, signalRelayDelay=800;
 static constexpr unsigned signalPwmLanUs=5000, signalPwmRelayUs=20000;
+static constexpr unsigned signalMeshHistory=6;
+static constexpr uint16_t signalMeshStartDelay=120;
 static constexpr unsigned signalMinPwmHz=20000, signalMaxPwmHz=500000;
 struct SyncSignalSample {
   uint64_t at;
@@ -4019,7 +4200,8 @@ static void syncSendSignal(){
   auto &signal=syncSignal;
   const uint64_t now=esp_timer_get_time();
   uint8_t body[syncFrameSize-syncHeaderSize-syncTagSize]{};
-  unsigned count=0;
+  unsigned count=0,overlap=0;
+  const bool nearbyMesh=meshLocalLinks()&meshBleLinks;
   portENTER_CRITICAL(&syncSignalLock);
   signal.pwmLan=uint32_t(syncLanPeer)!=0;
   if((!signal.lastSent||now-signal.lastSent>=syncInterval*1000)&&!signal.count)
@@ -4028,16 +4210,30 @@ static void syncSendSignal(){
   const bool pwmBatch=!signal.pwmLan&&signal.count&&signal.capture[signal.read].period&&
     signal.capture[(signal.read+signal.count-1)%signalCapacity].period;
   const unsigned deltaUnit=pwmBatch?4:1;
-  const unsigned batchUs=signal.pwmLan?8000:pwmBatch?120000:22000;
+  const unsigned batchUs=signal.pwmLan?8000:pwmBatch&&!nearbyMesh?120000:22000;
   if(signal.count&&(gpioSync.once||signal.count>=signalMaxRecords||
        (now>=signal.capture[signal.read].at&&now-signal.capture[signal.read].at>=batchUs))){
-    const auto first=signal.capture[signal.read];
+    unsigned start=signal.read;
+    // Carry recent PWM records across several mesh sends. Each copy keeps
+    // the source timestamp and serial, so later frames can repair gaps.
+    if(nearbyMesh&&pwmBatch&&signal.lastSent){
+      const auto &next=signal.capture[signal.read];
+      while(overlap<signalMeshHistory&&overlap+signal.count<signalMaxRecords){
+        const unsigned index=(start+signalCapacity-1)%signalCapacity;
+        const auto &repeat=signal.capture[index];
+        if(!repeat.period||repeat.serial+1!=signal.capture[start].serial||
+            repeat.at>next.at||next.at-repeat.at>(signalMeshHistory+1)*signalPwmRelayUs)break;
+        ++overlap;
+        start=index;
+      }
+    }
+    const auto first=signal.capture[start];
     syncU64(body,first.at);
     syncU32(body+8,first.serial);
     syncU32(body+12,signal.captureLost);
     body[16]=gpioSync.once|(pwmBatch?2:0);
-    while(count<signalMaxRecords&&count<signal.count){
-      const auto &sample=signal.capture[(signal.read+count)%signalCapacity];
+    while(count<signalMaxRecords&&count<overlap+signal.count){
+      const auto &sample=signal.capture[(start+count)%signalCapacity];
       const uint64_t elapsed=(sample.at-first.at)/deltaUnit;
       if(elapsed>UINT16_MAX||sample.serial!=first.serial+count)break;
       auto *row=body+signalHeader+count*signalRecord;
@@ -4048,11 +4244,12 @@ static void syncSendSignal(){
     }
   }
   portEXIT_CRITICAL(&syncSignalLock);
-  if(count&&syncSend(SyncSignal,body,signalHeader+count*signalRecord)){
+  if(count>overlap&&syncSend(SyncSignal,body,signalHeader+count*signalRecord)){
     portENTER_CRITICAL(&syncSignalLock);
     if(!gpioSync.once){
-      signal.read=(signal.read+count)%signalCapacity;
-      signal.count-=count;
+      const auto consumed=count-overlap;
+      signal.read=(signal.read+consumed)%signalCapacity;
+      signal.count-=consumed;
     }
     signal.lastSent=now;
     portEXIT_CRITICAL(&syncSignalLock);
@@ -4062,13 +4259,13 @@ static void syncSendSignal(){
 
 // Called with the playback queue locked. Keep a common time translation for
 // old and new records while slewing the playback clock toward the measured path.
-static void syncSetPlaybackTime(uint64_t base,uint64_t arrival,uint64_t now,bool lan,bool newest){
+static void syncSetPlaybackTime(uint64_t base,uint64_t arrival,uint64_t now,bool lan,bool newest,bool meshPwm){
   auto &signal=syncSignal;
   const bool empty=signal.queued==0;
   const bool needsAnchor=!signal.lastArrival||(empty&&newest&&int64_t(base)+signal.offset<=int64_t(now));
   if(gpioSync.delayMs||!syncClock.rtt||now-syncClock.lastReply>syncTimeout*1000){
     if(needsAnchor){
-      signal.delayUs=(gpioSync.delayMs?gpioSync.delayMs:lan?signalLanDelay:signalRelayDelay)*1000;
+      signal.delayUs=(gpioSync.delayMs?gpioSync.delayMs:meshPwm?signalMeshStartDelay:lan?signalLanDelay:signalRelayDelay)*1000;
       signal.offset=int64_t(arrival)+signal.delayUs-int64_t(base);
     }
     return;
@@ -4080,7 +4277,7 @@ static void syncSetPlaybackTime(uint64_t base,uint64_t arrival,uint64_t now,bool
     syncClock.jitter=(syncClock.jitter*7+difference+4)/8;
   }else syncClock.hasTransit=true;
   syncClock.transit=transit;
-  const auto guard=max<uint32_t>(lan?1200:60000,syncClock.rtt/2);
+  const auto guard=max<uint32_t>(meshPwm?2*signalPwmRelayUs:lan?1200:60000,syncClock.rtt/2);
   const auto target=min<uint32_t>(3000000,transit+guard+4*syncClock.jitter);
   // Grow slack immediately in the target estimate and let a passing burst decay.
   syncClock.target=max<uint32_t>(target,syncClock.target-syncClock.target/32);
@@ -4091,7 +4288,8 @@ static void syncSetPlaybackTime(uint64_t base,uint64_t arrival,uint64_t now,bool
     // If a frame is already out of slack, let the queue absorb the delay in
     // one step. Preserving the pending edge order avoids dropping a pulse.
     const int64_t remaining=int64_t(base)+signal.offset+correction-int64_t(now);
-    if(remaining<32)correction+=32-remaining;
+    if(remaining<32)
+      correction=max(correction,min(correction+32-remaining,syncClock.offset+syncClock.target-signal.offset));
   }
   if(!empty&&correction){
     const auto first=int64_t(signal.playback[signal.playHead].at);
@@ -4104,7 +4302,7 @@ static void syncSetPlaybackTime(uint64_t base,uint64_t arrival,uint64_t now,bool
   signal.delayUs=max<int64_t>(0,signal.offset-syncClock.offset);
 }
 
-static void syncReceiveSignal(const uint8_t *body,size_t len,uint64_t arrival,bool lan){
+static void syncReceiveSignal(const uint8_t *body,size_t len,uint64_t arrival,bool lan,bool meshPath){
   if((len-signalHeader)%signalRecord||body[16]>2)return;
   const unsigned count=(len-signalHeader)/signalRecord;
   const unsigned deltaUnit=body[16]==2?4:1;
@@ -4193,7 +4391,14 @@ static void syncReceiveSignal(const uint8_t *body,size_t len,uint64_t arrival,bo
     }
     const uint64_t now=esp_timer_get_time();
     portENTER_CRITICAL(&syncSignalLock);
-    syncSetPlaybackTime(base,arrival,now,lan,newest);
+    // Use the first record beyond the previous high-water mark for timing.
+    // The redundant prefix can be several connection intervals old.
+    uint64_t freshAt=base;
+    if(newest&&serial<signal.lastRxSerial){
+      const auto *row=body+signalHeader+(signal.lastRxSerial-serial)*signalRecord;
+      freshAt+=((unsigned(row[0])<<8)|row[1])*deltaUnit;
+    }
+    syncSetPlaybackTime(freshAt,arrival,now,lan,newest,meshPath&&deltaUnit==4);
     if(newest){
       signal.remoteLost=max(signal.remoteLost,syncU32(body+12));
       signal.lastArrival=arrival;
@@ -4207,26 +4412,16 @@ static void syncReceiveSignal(const uint8_t *body,size_t len,uint64_t arrival,bo
       const uint16_t period=(unsigned(row[4])<<8)|row[5];
       if(signal.playBegun&&id<=signal.lastPlayed)continue;
       if(period&&!(signal.pwmOutputMask&(1u<<slot)))continue;
+      unsigned pos=signal.queued;
+      while(pos&&signal.playback[(signal.playHead+pos-1)%signalCapacity].serial>id)--pos;
+      if(pos&&signal.playback[(signal.playHead+pos-1)%signalCapacity].serial==id)continue;
       if(at<=int64_t(now)||signal.queued==signalCapacity){
         ++signal.late;
         continue;
       }
       if(at-int64_t(now)>int64_t(syncTimeout)*1000)continue;
-      unsigned pos=signal.queued;
-      while(pos){
-        const auto previous=signal.playback[(signal.playHead+pos-1)%signalCapacity];
-        if(previous.serial<=id)break;
-        signal.playback[(signal.playHead+pos)%signalCapacity]=previous;
-        --pos;
-      }
-      if(pos&&signal.playback[(signal.playHead+pos-1)%signalCapacity].serial==id){
-        // Repeated source records can use a fresh transport sequence.
-        while(pos<signal.queued){
-          signal.playback[(signal.playHead+pos)%signalCapacity]=signal.playback[(signal.playHead+pos+1)%signalCapacity];
-          ++pos;
-        }
-        continue;
-      }
+      for(unsigned i=signal.queued;i>pos;--i)
+        signal.playback[(signal.playHead+i)%signalCapacity]=signal.playback[(signal.playHead+i-1)%signalCapacity];
       signal.playback[(signal.playHead+pos)%signalCapacity]={uint64_t(at),id,period,uint16_t((unsigned(row[2]&63)<<8)|row[3]),slot};
       ++signal.queued;
     }
@@ -4343,6 +4538,7 @@ static void syncReceive(const uint8_t *frame,size_t n,uint64_t arrived=0,uint32_
   if(kind==SyncClose&&len==0&&(gpioSync.mode==SyncListen?s.authorized:s.selected)){syncDisarm();return;}
   if(gpioSync.mode==SyncControl){
     if(kind==SyncProbe&&s.selected&&!gpioSync.once&&len==8){
+      s.last=millis();
       syncU64(body+8,arrived);
       syncU64(body+16,esp_timer_get_time());
       syncSend(SyncProbe,body,24);
@@ -4380,7 +4576,7 @@ static void syncReceive(const uint8_t *frame,size_t n,uint64_t arrived=0,uint32_
       syncResetSession();
     }
   }else if(kind==SyncSignal&&s.authorized&&len>=signalHeader+signalRecord){
-    syncReceiveSignal(body,len,arrived,lanAddress!=0||meshPath);
+    syncReceiveSignal(body,len,arrived,lanAddress!=0||meshPath,meshPath);
   }
   wipe(body,sizeof body);
 }
@@ -4479,7 +4675,8 @@ class SyncBroker {
   bool binary(const String &line){return socket.sendBIN((const uint8_t*)line.c_str(),line.length());}
   bool nostr(const char *topic,const uint8_t *data,size_t n,String *sentId=nullptr){
     uint8_t b64[180];
-    return nostrSend(socket,secret,pub,topic,data,n,b64,sizeof b64,sentId);
+    return nostrSend([this](String &event){return socket.sendTXT(event);},
+      secret,pub,topic,data,n,b64,sizeof b64,sentId);
   }
   bool publish(const SyncPacket &packet){
     if(route.kind==NOSTR_ROUTE)return nostr(config.output,packet.bytes,packet.length);
@@ -4888,7 +5085,6 @@ struct BleScanEntry { ble_addr_t address; int8_t rssi; char name[25]; };
 static BleScanEntry bleScanEntries[8]{};
 static unsigned bleScanCount;
 static QueueHandle_t bleJobs,bleReplies,bleNotices;
-static TaskHandle_t bleWorkerHandle;
 static BLEClient *bleClient;
 static bool bleBusy;
 static std::atomic<unsigned> bleDroppedNotices{};
@@ -5048,11 +5244,18 @@ static uint32_t meshBleNextScan,meshBleNextAdvertise;
 static uint64_t meshBleRoom,meshBleId,meshBleSkipped;
 static uint32_t meshBleSkipUntil;
 static std::atomic<uint32_t> meshBleSent{},meshBleLost{};
-static struct {
+struct MeshBleCandidate {
   ble_addr_t address;
   uint64_t id;
   int8_t rssi;
-} meshBleCandidate;
+};
+static struct {
+  MeshBleCandidate candidate;
+  uint32_t token,deadline,skipUntil;
+  uint64_t room,id,skipped;
+  bool complete;
+} meshBleScan;
+static uint32_t meshBleScanToken;
 
 static void meshBleTrack(std::atomic<uint16_t> (&slots)[2],uint16_t handle,bool add){
   for(auto &slot:slots){
@@ -5080,9 +5283,9 @@ class MeshBleServerEvents : public BLEServerCallbacks {
   }
 };
 class MeshBleReceive : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic *characteristic,ble_gap_conn_desc *) override{
+  void onWrite(BLECharacteristic *characteristic,ble_gap_conn_desc *desc) override{
     meshEnqueue(characteristic->getData(),characteristic->getLength(),
-      MeshBlePeripheral,meshBleGeneration.load());
+      MeshBlePeripheral,meshBleGeneration.load(),desc->conn_handle);
   }
 };
 class MeshBleSubscribe : public BLECharacteristicCallbacks {
@@ -5104,21 +5307,29 @@ static int meshBleGattEvent(ble_gap_event *event,void*){
     meshEnqueue(bytes,length,MeshBleCentral,meshBleGeneration.load());
   return 0;
 }
-static int meshBleDiscover(ble_gap_event *event,void *task){
+static int meshBleDiscover(ble_gap_event *event,void *context){
+  const auto token=uint32_t(reinterpret_cast<uintptr_t>(context));
   if(event->type==BLE_GAP_EVENT_DISC_COMPLETE){
-    xTaskNotifyGive((TaskHandle_t)task);
+    portENTER_CRITICAL(&meshBleConfigLock);
+    if(token==meshBleScan.token)meshBleScan.complete=true;
+    portEXIT_CRITICAL(&meshBleConfigLock);
   }else if(event->type==BLE_GAP_EVENT_DISC){
     const auto &adv=event->disc;
     ble_hs_adv_fields fields{};
     if(ble_hs_adv_parse_fields(&fields,adv.data,adv.length_data)||fields.mfg_data_len!=20)return 0;
     const auto *data=fields.mfg_data;
-    if(data[0]!=255||data[1]!=255||data[2]!='T'||data[3]!='M'||syncU64(data+4)!=meshBleRoom)return 0;
+    if(data[0]!=255||data[1]!=255||data[2]!='T'||data[3]!='M'||adv.rssi<-88)return 0;
+    const auto room=syncU64(data+4);
     const auto id=syncU64(data+12);
-    if(id<=meshBleId||adv.rssi<-88||(id==meshBleSkipped&&(int32_t)(millis()-meshBleSkipUntil)<0))return 0;
-    if(!meshBleCandidate.id||id<meshBleCandidate.id||
-        (id==meshBleCandidate.id&&adv.rssi>meshBleCandidate.rssi)){
-      meshBleCandidate={adv.addr,id,adv.rssi};
-    }
+    const auto now=millis();
+    portENTER_CRITICAL(&meshBleConfigLock);
+    auto &scan=meshBleScan;
+    auto &candidate=scan.candidate;
+    if(token==scan.token&&room==scan.room&&id>scan.id&&
+        !(id==scan.skipped&&(int32_t)(now-scan.skipUntil)<0)&&
+        (!candidate.id||id<candidate.id||(id==candidate.id&&adv.rssi>candidate.rssi)))
+      candidate={adv.addr,id,adv.rssi};
+    portEXIT_CRITICAL(&meshBleConfigLock);
   }
   return 0;
 }
@@ -5148,8 +5359,16 @@ static bool meshBleStart(){
   meshBleAdvertiser=BLEDevice::getAdvertising();
   return meshBleAdvertiser;
 }
+static void meshBleCancelScan(){
+  portENTER_CRITICAL(&meshBleConfigLock);
+  const bool pending=meshBleScan.token&&!meshBleScan.complete;
+  meshBleScan.token=0;
+  portEXIT_CRITICAL(&meshBleConfigLock);
+  if(pending)ble_gap_disc_cancel();
+}
 static void meshBleReset(uint32_t generation){
   meshBlePaths=0;
+  meshBleCancelScan();
   if(meshBleAdvertiser)meshBleAdvertiser->stop();
   meshBleRemote=nullptr;
   meshBleRxConnection=BLE_HS_CONN_HANDLE_NONE;
@@ -5169,22 +5388,25 @@ static void meshBleReset(uint32_t generation){
   }
   meshBleGeneration=generation;
 }
-static void meshBleConnect(){
+static void meshBleStartScan(uint32_t now){
   uint8_t own;
   if(ble_hs_id_infer_auto(0,&own))return;
   ble_gap_disc_params parameters{};
   parameters.passive=1;parameters.itvl=128;parameters.window=32;parameters.filter_duplicates=1;
-  meshBleCandidate={};
-  ulTaskNotifyTake(pdTRUE,0);
-  if(ble_gap_disc(own,480,&parameters,meshBleDiscover,xTaskGetCurrentTaskHandle()))return;
-  if(!ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(780))){
-    ble_gap_disc_cancel();
-    return;
+  if(!++meshBleScanToken)++meshBleScanToken;
+  portENTER_CRITICAL(&meshBleConfigLock);
+  meshBleScan={{},meshBleScanToken,now+780,meshBleSkipUntil,meshBleRoom,meshBleId,meshBleSkipped,false};
+  portEXIT_CRITICAL(&meshBleConfigLock);
+  if(ble_gap_disc(own,480,&parameters,meshBleDiscover,reinterpret_cast<void*>(uintptr_t(meshBleScanToken)))){
+    portENTER_CRITICAL(&meshBleConfigLock);
+    meshBleScan.token=0;
+    portEXIT_CRITICAL(&meshBleConfigLock);
   }
-  if(!meshBleCandidate.id||meshActive.load()!=meshBleGeneration.load())return;
+}
+static void meshBleConnect(const MeshBleCandidate &candidate){
   if(!meshBleClient)meshBleClient=BLEDevice::createClient();
   if(meshBleClient&&meshBleClient->getConnId()==BLE_HS_CONN_HANDLE_NONE&&
-      meshBleClient->connect(BLEAddress(meshBleCandidate.address),meshBleCandidate.address.type,2500)){
+      meshBleClient->connect(BLEAddress(candidate.address),candidate.address.type,2500)){
     auto *service=meshBleClient->getService(meshBleServiceId);
     auto *notify=service?service->getCharacteristic(meshBleTxId):nullptr;
     auto *write=service?service->getCharacteristic(meshBleRxId):nullptr;
@@ -5192,13 +5414,18 @@ static void meshBleConnect(){
         ble_att_mtu(meshBleClient->getConnId())>=meshFrameMax+3){
       meshBleRxHandle=notify->getHandle();
       meshBleRxConnection=meshBleClient->getConnId();
-      if(notify->subscribe(true,nullptr,true)){meshBleRemote=write;return;}
+      if(notify->subscribe(true,nullptr,true)){
+        meshBleRemote=write;
+        // 15–25 ms connection events with no peripheral sleep latency.
+        meshBleClient->updateConnParams(12,20,0,400);
+        return;
+      }
       meshBleRxConnection=BLE_HS_CONN_HANDLE_NONE;
       meshBleRxHandle=0;
     }
     meshBleClient->disconnect();
   }
-  meshBleSkipped=meshBleCandidate.id;
+  meshBleSkipped=candidate.id;
   meshBleSkipUntil=millis()+9500;
 }
 static void meshBleTick(){
@@ -5246,15 +5473,26 @@ static void meshBleTick(){
     }
     if(packet.link&MeshBlePeripheral)for(auto &slot:meshBleSubscribers){
       const auto handle=slot.load();
-      if(handle==BLE_HS_CONN_HANDLE_NONE||ble_att_mtu(handle)<packet.length+3)continue;
+      if(handle==BLE_HS_CONN_HANDLE_NONE||handle==packet.ingress||ble_att_mtu(handle)<packet.length+3)continue;
       auto *message=ble_hs_mbuf_from_flat(packet.bytes,packet.length);
       if(message&&ble_gatts_notify_custom(handle,meshBleTx->getHandle(),message)==0)++meshBleSent;
       else ++meshBleLost;
     }
   }
-  if(!meshBleRemote&&(int32_t)(now-meshBleNextScan)>=0&&incoming<2){
+  MeshBleCandidate candidate{};
+  portENTER_CRITICAL(&meshBleConfigLock);
+  if(meshBleScan.complete&&meshBleScan.token){
+    candidate=meshBleScan.candidate;
+    meshBleScan.token=0;
+  }
+  const bool scanning=meshBleScan.token!=0;
+  const bool timedOut=scanning&&(int32_t)(now-meshBleScan.deadline)>=0;
+  portEXIT_CRITICAL(&meshBleConfigLock);
+  if(timedOut)meshBleCancelScan();
+  if(candidate.id&&meshActive.load()==generation)meshBleConnect(candidate);
+  else if(!scanning&&!meshBleRemote&&(int32_t)(now-meshBleNextScan)>=0&&incoming<2){
     meshBleNextScan=now+2200+(esp_random()%1100);
-    meshBleConnect();
+    meshBleStartScan(now);
   }
 }
 
@@ -5262,7 +5500,9 @@ static void bleWorker(void*){
   BleJob job;
   static BleReply reply;
   for(;;){
-    if(xQueueReceive(bleJobs,&job,pdMS_TO_TICKS(15))==pdPASS){
+    ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(15));
+    if(xQueueReceive(bleJobs,&job,0)==pdPASS){
+      if(job.op==BleScan||job.op==BleConnect)meshBleCancelScan();
       reply={};
       memcpy(reply.peer,job.peer,sizeof reply.peer);
       if(const char *message=bleExecute(job,reply)){bleAdd(reply,message);bleAdd(reply,"\r\n");}
@@ -5333,6 +5573,7 @@ static void bleConsole(Peer &p,char *args){
   }
   memcpy(job.peer,p.id,sizeof job.peer);
   bleBusy=xQueueSend(bleJobs,&job,0)==pdPASS;
+  if(bleBusy)xTaskNotifyGive(bleWorkerHandle);
   output(p,bleBusy?"BLE operation queued.\r\n":"BLE queue unavailable.\r\n");
 }
 #endif
@@ -5932,7 +6173,7 @@ static bool nostrSign(const uint8_t *secret,const uint8_t *pub,const uint8_t msg
   wipe(buf,sizeof buf);wipe(aux,sizeof aux);wipe(digest,sizeof digest);wipe(p,sizeof p);
   if(rc)wipe(sig,64);return !rc;
 }
-static bool nostrSend(WebSocketsClient &client,const uint8_t *secret,const uint8_t *pubKey,const char *topic,
+static bool nostrSend(const std::function<bool(String&)> &transmit,const uint8_t *secret,const uint8_t *pubKey,const char *topic,
   const uint8_t *data,size_t n,uint8_t *b64,size_t capacity,String *sentId){
   if(n>FRAME+17)return false;
   // Strictly base64 and ASCII topic, so the canonical NIP-01 JSON needs no escaping.
@@ -5944,11 +6185,12 @@ static bool nostrSend(WebSocketsClient &client,const uint8_t *secret,const uint8
   uint8_t id[32],sig[64];if(!hash(canonical.c_str(),canonical.length(),id)||!nostrSign(secret,pubKey,id,sig))return false;
   String eventId=hex(id,32);if(sentId)*sentId=eventId;
   String event="[\"EVENT\",{\"id\":\""+eventId+"\",\"pubkey\":\""+pub+"\",\"created_at\":"+ts+",\"kind\":"+kind+",\"tags\":"+tags+",\"content\":\""+content+"\",\"sig\":\""+hex(sig,64)+"\"}]";
-  wipe(sig,sizeof sig);return client.sendTXT(event);
+  wipe(sig,sizeof sig);return transmit(event);
 }
 static bool nostrEvent(const String &topic,const uint8_t *data,size_t n,bool probe){
   static uint8_t b64[2800];
-  return nostrSend(ws,nostrSecret,nostrPub,topic.c_str(),data,n,b64,sizeof b64,probe?&nostrProbe:nullptr);
+  return nostrSend([](String &event){return ws.sendTXT(event);},
+    nostrSecret,nostrPub,topic.c_str(),data,n,b64,sizeof b64,probe?&nostrProbe:nullptr);
 }
 static void nostrConnected(){
   nostrProbe="";memset(nostrSeen,0,sizeof nostrSeen);nostrSeenAt=0;wipe(nostrSecret,32);
@@ -6374,7 +6616,7 @@ static bool seenReady=false;
 static int probeCode=0;
 static String note="Select a network to begin.";
 static Config pending{};
-static bool hasIP(){return WiFi.status()==WL_CONNECTED && WiFi.localIP()!=IPAddress(0,0,0,0);}
+static bool hasIP(){return WiFi.status()==WL_CONNECTED&&WiFi.STA.hasIP();}
 static bool configured(){return profiles.magic==PROFILES_MAGIC&&profiles.count>0&&profiles.count<=MAX_PROFILES;}
 static int profileIndex(const char *ssid){
   for(unsigned i=0;i<profiles.count;i++)if(!strcmp(profiles.entries[i].ssid,ssid))return (int)i;
@@ -6642,11 +6884,8 @@ static void startTunnel(){
 #if TTY_HTTP
   if(r.kind==HTTP_ROUTE){pollTLS.setCACertBundle(bundle,bundleSize);pollTLS.setHandshakeTimeout(3);tunnel=true;return;}
 #endif
-  static String target;target=r.path;
-  if(r.kind==RELAY_ROUTE){if(target.endsWith("/"))target.remove(target.length()-1);target+=path;}
-  ws.beginSslWithBundle(r.host,r.port,target.c_str(),bundle,bundleSize,r.kind==MQTT_ROUTE?"mqtt":r.kind==STOMP_ROUTE?"v12.stomp":"");
-  ws.setExtraHeaders(r.kind==RELAY_ROUTE?headers.c_str():"");
-  ws.onEvent(event);ws.setReconnectInterval(2000);ws.enableHeartbeat(20000,5000,2);tunnel=true;
+  tunnel=ws.begin(routeIndex,bundle,bundleSize);
+  if(!tunnel){routeFailed=true;relayDiagnostic("Could not allocate the WebSocket worker");}
 }
 static void serviceTransport(){
   const uint32_t now=millis();
@@ -6663,7 +6902,7 @@ static void serviceTransport(){
 #if TTY_HTTP
     if(ROUTES[routeIndex].kind==HTTP_ROUTE)pollService();else
 #endif
-    ws.poll();
+    if(!ws.poll())routeFailed=true;
   }
   if(relayReady&&(ROUTES[routeIndex].kind==MQTT_ROUTE||ROUTES[routeIndex].kind==NATS_ROUTE)&&(uint32_t)(millis()-brokerPingAt)>=10000){
     if(brokerPingPending)routeFailed=true;
@@ -6699,24 +6938,37 @@ static bool enablePhoneNAT(){
 }
 // Unauthenticated HTTP probe is only a hint: 204 does NOT prove the TTY relay
 // is reachable. Never follow redirects, post credentials, or trust probe body.
-static void probeInternet(){
-  if(!hasIP())return;
+struct InternetProbeResult { uint32_t started; int status; };
+static QueueHandle_t probeResults;
+static bool probeRunning;
+static void runInternetProbe(void *arg){
+  InternetProbeResult result{uint32_t(reinterpret_cast<uintptr_t>(arg)),-1};
   // Only parse the status line; no HTTPClient, redirect handler or response body.
-  WiFiClient probe;probeCode=-1;
-  if(probe.connect("connectivitycheck.gstatic.com",80,1800)){
-    static const char req[]="GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\nConnection: close\r\n\r\n";
-    if(probe.write((const uint8_t*)req,sizeof req-1)==sizeof req-1){
-      char line[32]{};size_t used=0;uint32_t started=millis();
-      while((uint32_t)(millis()-started)<1800&&used<sizeof line-1){
-        if(!probe.available()){if(!probe.connected())break;delay(2);continue;}
-        int c=probe.read();if(c<0)continue;if(c=='\n')break;line[used++]=(char)c;
+  {
+    WiFiClient probe;
+    if(probe.connect("connectivitycheck.gstatic.com",80,1800)){
+      static const char req[]="GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\nConnection: close\r\n\r\n";
+      if(probe.write((const uint8_t*)req,sizeof req-1)==sizeof req-1){
+        char line[32]{};size_t used=0;uint32_t started=millis();
+        while((uint32_t)(millis()-started)<1800&&used<sizeof line-1){
+          if(!probe.available()){if(!probe.connected())break;delay(2);continue;}
+          int c=probe.read();if(c<0)continue;if(c=='\n')break;line[used++]=(char)c;
+        }
+        if(used>=12&&(!strncmp(line,"HTTP/1.0 ",9)||!strncmp(line,"HTTP/1.1 ",9))&&line[9]>='1'&&line[9]<='5'&&line[10]>='0'&&line[10]<='9'&&line[11]>='0'&&line[11]<='9')
+          result.status=(line[9]-'0')*100+(line[10]-'0')*10+line[11]-'0';
       }
-      if(used>=12&&(!strncmp(line,"HTTP/1.0 ",9)||!strncmp(line,"HTTP/1.1 ",9))&&line[9]>='1'&&line[9]<='5'&&line[10]>='0'&&line[10]<='9'&&line[11]>='0'&&line[11]<='9')
-        probeCode=(line[9]-'0')*100+(line[10]-'0')*10+line[11]-'0';
     }
-    probe.stop();
   }
-  lastProbe=millis();localLog().printf("Internet probe HTTP=%d\n",probeCode);
+  xQueueOverwrite(probeResults,&result);
+  vTaskDelete(nullptr);
+}
+static void probeInternet(){
+  if(!hasIP()||probeRunning)return;
+  lastProbe=millis();
+  if(!probeResults)probeResults=xQueueCreate(1,sizeof(InternetProbeResult));
+  probeRunning=probeResults&&xTaskCreate(runInternetProbe,"tty-probe",4096,
+    reinterpret_cast<void*>(uintptr_t(lastProbe)),1,nullptr)==pdPASS;
+  if(!probeRunning)probeCode=-1;
 }
 static bool isAPClient(){return portal&&http.client().localIP()==apIP&&sameSubnet(http.client().remoteIP(),apIP,apMask);}
 static bool isSetupClient(){String h=http.hostHeader();return isAPClient()&&(h==apIP.toString()||h==apIP.toString()+":80");}
@@ -7633,6 +7885,10 @@ static void setupHttp(){
 }
 void setup(){
   Serial.begin(115200);WiFi.persistent(false);WiFi.mode(WIFI_STA);
+#if CONFIG_IDF_TARGET_ESP32C6 && defined(TTY_C6_BAD_SRAM_WORD)
+  localLog().printf("SRAM region excluded from heap: 0x%08lx–0x%08lx\n",
+    (unsigned long)ttySramRegion,(unsigned long)(ttySramRegion+31));
+#endif
   localLog().println("ESP-TTY: p=reopen setup, s=status, r=next carrier, k=private TTY key, b=USB bridge (USB CDC builds).");
   if(!prefs.begin("tty-node",false)){localLog().println("NVS unavailable");return;}
   restoreRoute();
@@ -7656,7 +7912,23 @@ void setup(){
   }else startPortal(false);
 }
 void loop(){
-  reapPeers();saveRoster();
+  static uint64_t lastLoopAt;
+  static uint32_t longestLoop;
+  const auto loopAt=uint64_t(esp_timer_get_time());
+  if(lastLoopAt)longestLoop=max(longestLoop,uint32_t(loopAt-lastLoopAt));
+  lastLoopAt=loopAt;
+  reapPeers();
+  // Flash erase can mask the timer interrupt. Coalesce background roster
+  // writes until timed GPIO capture and playback are idle.
+  if(!syncSignal.capturing&&!syncSignal.playing)saveRoster();
+  InternetProbeResult probe;
+  if(probeResults&&xQueueReceive(probeResults,&probe,0)==pdPASS){
+    probeRunning=false;
+    if(probe.started==lastProbe){
+      probeCode=probe.status;
+      localLog().printf("Internet probe HTTP=%d\n",probeCode);
+    }
+  }
   if(!keyHex.length()){delay(1000);return;}
   if(!usbBridge&&Serial.available()){
     char cmd=Serial.read();
@@ -7680,11 +7952,24 @@ void loop(){
         relayDiagnostic("Manual carrier switch; trying "+routeEndpoint(routeIndex));
       }else localLog().println("Connect upstream Wi-Fi before switching carriers.");
     }else if(cmd=='s'){
+      localLog().printf("Uptime=%lu s reset=%d max loop gap=%lu us\n",
+        (unsigned long)(esp_timer_get_time()/1000000),int(esp_reset_reason()),(unsigned long)longestLoop);
       localLog().printf("Route %u/%u: %s\n",(unsigned)(routeIndex+1),(unsigned)ROUTE_COUNT,routeEndpoint(routeIndex).c_str());
       localLog().printf("Wi-Fi status=%d STA IP=%s channel=%d\n",(int)WiFi.status(),WiFi.localIP().toString().c_str(),(int)WiFi.channel());
       localLog().printf("Probe HTTP=%d clock=%s relay=%s config=%s heap=%lu\n",probeCode,time(nullptr)>=1700000000?"valid":"waiting",relayReady?"REGISTERED":tunnel?"connecting":"waiting",candidate?"pending":configured()?"stored":"none",(unsigned long)ESP.getFreeHeap());
       localLog().printf("Relay detail: %s\n",relayDetail.c_str());
       localLog().printf("Saved Wi-Fi profiles=%u\n",(unsigned)profiles.count);
+      if(meshActive.load()){
+        localLog().printf("Mesh paths=%u Wi-Fi rx=%lu BLE rx=%lu forwarded=%lu\n",
+          unsigned(meshLocalLinks()),(unsigned long)(mesh.rx[0]+mesh.rx[1]),
+          (unsigned long)(mesh.rx[2]+mesh.rx[3]),(unsigned long)mesh.forwarded);
+      }
+      if(gpioSync.mode){
+        String report;
+        syncSignalStatus(report);
+        localLog().printf("GPIO sync mode=%u stage=%u linked=%u\n%s",unsigned(gpioSync.mode),
+          unsigned(gpioSync.session.stage),unsigned(gpioSync.session.applied||gpioSync.session.acknowledged),report.c_str());
+      }
       if(bootWindow)localLog().printf("Boot setup=%s\n",bootHeld?"held":"20-second window");
       if(portal){localLog().printf("AP clients=%d captive DNS=%s phone routing=%s\n",(int)WiFi.softAPgetStationNum(),dnsOn?"active":"off",natOn?"on":"off");logSetup();}
       else localLog().println("Setup AP closed; send p to reopen.");
@@ -7746,7 +8031,9 @@ void loop(){
     }
   }else serviceTransport();
   if(relayReady){
-    if(!seenReady){rememberRoute();seenReady=true;lastReadyAt=millis();note="TTY ONLINE. Select Finish when ready; setup closes in 5 minutes.";if(natOn)localOnly();}
+    static bool routeCachePending;
+    if(!seenReady){routeCachePending=true;seenReady=true;lastReadyAt=millis();note="TTY ONLINE. Select Finish when ready; setup closes in 5 minutes.";if(natOn)localOnly();}
+    if(routeCachePending&&!syncSignal.capturing&&!syncSignal.playing){rememberRoute();routeCachePending=false;}
     if(candidate){
       if(commitProfile(pending)){
         if(cfg.locked!=pending.locked||!equal(cfg.verifier,pending.verifier,sizeof cfg.verifier)){
