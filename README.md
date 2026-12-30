@@ -160,7 +160,7 @@ Connect in TTY with the node's existing relay key. Use `clear` to clear the term
 | `gpio reset` | Close the GPIO buses, release the live pins, and clear their labels while keeping saved profiles |
 | `sync listen SRC>DST [SRC>DST ...] [--delay MS] [--private] [--password PASS]` | Mirror observed source pin levels to local GPIO outputs |
 | `sync control ADDRESS [once] [--password PASS]` | Capture the requested source pins and stream them to the listener, or copy their instantaneous values |
-| `sync status` / `sync stop` | Show link and clock status or stop syncing |
+| `sync remember` / `sync status` / `sync stop` | Save the live role for reboot recovery, show link and clock status, or stop and clear recovery |
 
 The Arduino board selection determines the pin map. ESP-TTY displays it alongside the detected chip model. XIAO ESP32-C3, C6, and S3 show the physical header with USB at the top. ESP32, ESP32-C3, C6, S2, and S3 Dev Module targets show a logical map of chip GPIO numbers because header layouts vary. Use a board pad name or a chip GPIO number from the map. ADC1-capable pins support raw 12-bit readings. USB, flash, RF, boot, and other board-reserved signals stay under board control. These are 3.3 V pins. [XIAO ESP32-C6 pinout](https://wiki.seeedstudio.com/xiao_esp32c6_getting_started/) · [ESP32 GPIO capabilities](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/peripherals/gpio.html)
 
@@ -203,11 +203,17 @@ The listener measures round-trip timing before playback and offers a lead based 
 
 Two XIAO ESP32-C6 boards negotiated a 400 ms lead over the mesh and replayed about 3,000 samples each over one minute with zero misses or capture drops and both TTY sessions closed. Two comparisons of the hardware PWM duty waveform estimated relative phase differences of 3.5 ms and 1.3 ms. The register reads took up to 2 ms each.
 
+Add `--fast` to both commands for a faster stream from one hardware PWM source. This setting requires mesh-only shared-deadline playback. It targets 1,600 measured duty samples per second and batches them with their timing. For a 200 Hz sine, use `gpio osc D1 sine 200` on the controller and `sync listen D1>LED --mesh --aligned --fast` on the receiver. Finish with `sync control ADDRESS --mesh --mirror LED --fast`. Actual capture rate and output fidelity depend on the radio path and board load.
+
 #### Analog voltage
 
 Connect an MCP4725 DAC to the receiving ESP's enabled I²C bus and arm a mapping such as `sync listen D0~0x60 --dac-mv 3300`. The number after `~` is the DAC's I²C address. Set `--dac-mv` to the actual DAC supply voltage in millivolts. Use an ADC-capable input on the source. The source samples calibrated millivolts at a nominal 1 kHz over LAN or 250 Hz over relays, and the remote voltage appears at the DAC output. Wire the DAC for ESP-compatible I²C levels. The bus is reserved for sync while the analog mapping is armed. A session can combine one analog mapping with digital mappings. Analog bandwidth, voltage range, and timing depend on the ADC, DAC, and link. DAC updates are volatile and the previous DAC setting is restored when the live session ends.
 
-Boards keep the live pairing in RAM after TTY closes. After 4.5 seconds without a valid update the receiver restores its previous settings and waits for reconnection. `sync stop` ends the link. Rebooting clears the pairing. `sync control ADDRESS once` copies the initial observed levels or voltage and leaves the result applied.
+Boards keep the live pairing after TTY closes. After 4.5 seconds without a valid update the receiver restores its previous settings and waits for reconnection. `sync control ADDRESS once` copies the initial observed levels or voltage and leaves the result applied.
+
+#### Reboot recovery
+
+Run `sync remember` on both ESPs once the controller has a live mapping. Each saves its role, pin mappings, and transport settings. The controller also saves the capture pins’ mode, output level, and oscillator settings, including later GPIO changes. Recovery stores the peer capability and any explicitly configured controller sync password in local NVS. A reboot re-arms the saved role and builds a fresh authenticated link and playback schedule. Oscillators recover their settings and display a newly timed cycle. `sync stop` clears the saved role locally and on the authenticated peer when it receives the stop.
 
 Background peer-roster snapshots and last-carrier saves wait for capture and playback to go idle. A flash erase can delay the hardware timer interrupt during a live stream. [ESP-IDF GPTimer cache safety](https://docs.espressif.com/projects/esp-idf/en/v5.5.3/esp32c6/api-reference/peripherals/gptimer.html#cache-safety)
 
